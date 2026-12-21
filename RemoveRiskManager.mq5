@@ -9,7 +9,7 @@
 //|                                                                  |
 //|  这个脚本只删图表对象，不会平仓，也不会删除已经开出去的订单。     |
 //+------------------------------------------------------------------+
-#property copyright "Risk Manager"
+#property copyright "Risk Manager, MIT License"
 #property version   "1.00"
 #property description "清除图表上 Risk Manager 残留的面板和线"
 #property script_show_inputs

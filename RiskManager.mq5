@@ -14,9 +14,9 @@
 //|  使用前请先看同目录 README.md。建议先在模拟盘练习。               |
 //+------------------------------------------------------------------+
 
-#property copyright   "Risk Manager"
+#property copyright   "Risk Manager, MIT License"
 #property link        ""
-#property version     "1.14"
+#property version     "1.18"
 #property description "按账户净值百分比计算手数。拖动止损线后实时更新手数，点击 Buy / Sell 下单。"
 #property description "支持 TP1 部分平仓，剩余仓位可推到保本，再由 TP2 离场。"
 
@@ -28,7 +28,7 @@
 #define PANEL_X         12     // 面板左边距
 #define PANEL_Y         28     // 面板上边距
 #define PANEL_W         268    // 面板宽度
-#define PANEL_H         464    // 面板高度
+#define PANEL_H         514    // 面板高度
 #define ROW_H           22     // 面板里每一行文字的高度
 
 //+------------------------------------------------------------------+
@@ -41,12 +41,13 @@ input int    InpSlippage         = 30;         // 允许的滑点，单位是 po
 input int    InpMaxSpreadPoints  = 0;          // 点差超过这个值就拒绝下单；0 表示不限制
 input double InpCommissionPerLot = 0.0;        // 每手来回佣金，会算进风险里；没有佣金就填 0
 input string InpComment          = "RM";       // 订单注释，会出现在 MT5 的交易列表里
+input int    InpPendingExpiry    = 0;          // 挂单有效时间：0一直有效 1=15分钟 2=1小时 3=4小时 4=当天
 
 input group "风险"
 input double InpRiskPercent      = 1.0;        // 默认风险：净值的百分之几
-input double InpMinRiskPercent   = 0.5;        // 面板上能调到的最小风险
+input double InpMinRiskPercent   = 0.1;        // 面板上能调到的最小风险
 input double InpMaxRiskPercent   = 5.0;        // 面板上能调到的最大风险
-input double InpRiskStep         = 0.5;        // 每点一次 + / -，风险变化多少
+input double InpRiskStep         = 0.1;        // 每点一次 + / -，风险变化多少
 
 input group "部分止盈"
 input bool   InpPartialEnable    = true;       // 启动时是否默认打开部分止盈
@@ -74,6 +75,12 @@ int    g_dragging        = 0;      // 正在拖哪条线：0无 1=SL 2=TP1 3=TP2
 bool   g_mouseScroll     = true;   // 记住图表原来能不能用鼠标拖动翻页
 bool   g_leftWasDown     = false;  // 上一帧鼠标左键是否按下，用来判断“刚刚按下”
 string g_symbol          = "";     // 当前这轮 EA 绑定的品种。换品种时 _Symbol 可能已经变了，保存状态必须用这个
+int    g_pendingExpiry   = 0;      // 挂单有效时间档位：0一直 1=15分钟 2=1小时 3=4小时 4=当天
+bool   g_panelCollapsed  = false;  // 面板是否收起
+int    g_mouseX          = 0;      // 最近一次鼠标位置，滚轮事件里要用
+int    g_mouseY          = 0;
+int    g_savedScale      = 2;      // 滚轮前的图表缩放，用来挡住图表跟着缩放
+bool   g_hoverPanel      = false;
 
 //+------------------------------------------------------------------+
 //| 小工具函数                                                        |
@@ -180,12 +187,15 @@ double NormalizeVolumeDown(double volume)
    return NormalizeDouble(volume, VolumeDigits());
 }
 
-// 把风险限制在 0.5% ~ 5% 之间。
+// 把风险限制在 0.1% ~ 5% 之间，并按 0.1% 一档对齐。
 double ClampRisk(const double value)
 {
-   double v = value;
-   if(v < InpMinRiskPercent)
-      v = InpMinRiskPercent;
+   double v = MathRound(value * 10.0) / 10.0;
+   double minRisk = MathMin(InpMinRiskPercent, 0.1);
+   if(minRisk < 0.1)
+      minRisk = 0.1;
+   if(v < minRisk)
+      v = minRisk;
    if(v > InpMaxRiskPercent)
       v = InpMaxRiskPercent;
    return NormalizeDouble(v, 1);
@@ -214,6 +224,8 @@ void SaveState()
    GlobalVariableSet(ChartKey("PARTIAL"), g_partialEnable ? 1.0 : 0.0);
    GlobalVariableSet(ChartKey("PCT"), g_tp1ClosePercent);
    GlobalVariableSet(ChartKey("BE"), g_moveBE ? 1.0 : 0.0);
+   GlobalVariableSet(ChartKey("EXPIRY"), g_pendingExpiry);
+   GlobalVariableSet(ChartKey("FOLD"), g_panelCollapsed ? 1.0 : 0.0);
 }
 
 // 启动时读取上次保存的状态。如果是第一次运行，就用 input 里的默认值。
@@ -223,6 +235,9 @@ void LoadState()
    g_partialEnable   = InpPartialEnable;
    g_tp1ClosePercent = ClampPercent(InpTP1ClosePercent);
    g_moveBE          = InpMoveBEAfterTP1;
+   g_pendingExpiry   = InpPendingExpiry;
+   if(g_pendingExpiry < 0 || g_pendingExpiry > 4)
+      g_pendingExpiry = 0;
 
    if(GlobalVariableCheck(ChartKey("RISK")))
       g_riskPercent = ClampRisk(GlobalVariableGet(ChartKey("RISK")));
@@ -240,6 +255,14 @@ void LoadState()
       g_tp2Price = GlobalVariableGet(ChartKey("TP2"));
    if(GlobalVariableCheck(ChartKey("ENTRY")))
       g_entryPrice = GlobalVariableGet(ChartKey("ENTRY"));
+   if(GlobalVariableCheck(ChartKey("EXPIRY")))
+   {
+      g_pendingExpiry = (int)GlobalVariableGet(ChartKey("EXPIRY"));
+      if(g_pendingExpiry < 0 || g_pendingExpiry > 4)
+         g_pendingExpiry = 0;
+   }
+   if(GlobalVariableCheck(ChartKey("FOLD")))
+      g_panelCollapsed = (GlobalVariableGet(ChartKey("FOLD")) > 0.5);
 }
 
 // 删除本 EA 画出来的全部图表对象。
@@ -275,9 +298,9 @@ void CreateHLine(const string name, const double price, const color clr, const s
    ObjectSetDouble(0, name, OBJPROP_PRICE, price);                 // 线的价格
    ObjectSetInteger(0, name, OBJPROP_COLOR, clr);                  // 颜色
    ObjectSetInteger(0, name, OBJPROP_STYLE, selectable ? STYLE_SOLID : STYLE_DOT);
-   ObjectSetInteger(0, name, OBJPROP_WIDTH, selectable ? 3 : 1);   // 线粗一点，鼠标更容易抓住
+   ObjectSetInteger(0, name, OBJPROP_WIDTH, 1);                    // 线保持细线，拖动改由右侧操作块完成
    ObjectSetInteger(0, name, OBJPROP_BACK, false);                 // 画在 K 线前面，方便拖
-   ObjectSetInteger(0, name, OBJPROP_SELECTABLE, selectable);      // 是否允许选中后拖动
+   ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);           // 线本身不拖，避免碰到线就被拽走
    ObjectSetInteger(0, name, OBJPROP_SELECTED, false);
    ObjectSetInteger(0, name, OBJPROP_HIDDEN, false);
    ObjectSetInteger(0, name, OBJPROP_ZORDER, 5);
@@ -316,14 +339,76 @@ void EnsureDefaultLines()
    g_entryPrice = NormalizePrice(g_entryPrice);
 }
 
+void UpdateDragHandles();
+
 // 把 4 条线画到图表上。
 void DrawTradeLines()
 {
    EnsureDefaultLines();
-   CreateHLine(Obj("SL"), g_slPrice, clrTomato, "SL  按住拖动", true);
-   CreateHLine(Obj("TP1"), g_tp1Price, clrLimeGreen, "TP1 按住拖动", true);
-   CreateHLine(Obj("TP2"), g_tp2Price, clrDodgerBlue, "TP2 按住拖动", true);
-   CreateHLine(Obj("ENTRY"), g_entryPrice, clrGold, "入场 按住拖动", true);
+   CreateHLine(Obj("SL"), g_slPrice, clrTomato, "SL", true);
+   CreateHLine(Obj("TP1"), g_tp1Price, clrLimeGreen, "TP1", true);
+   CreateHLine(Obj("TP2"), g_tp2Price, clrDodgerBlue, "TP2", true);
+   CreateHLine(Obj("ENTRY"), g_entryPrice, clrGold, "入场", true);
+   UpdateDragHandles();
+}
+
+// 小周期里默认止损可能超出当前屏幕。重置时把线收进可见价格范围。
+void FitLinesIntoView()
+{
+   double pmax = ChartGetDouble(0, CHART_PRICE_MAX);
+   double pmin = ChartGetDouble(0, CHART_PRICE_MIN);
+   double bid = BidPrice();
+   if(pmax <= pmin || bid <= 0.0)
+      return;
+
+   double margin = (pmax - pmin) * 0.08;
+   double top = pmax - margin;
+   double bot = pmin + margin;
+   if(top <= bot)
+      return;
+
+   double maxUp = top - bid;
+   double maxDn = bid - bot;
+   if(maxUp <= TickSize() || maxDn <= TickSize())
+      return;
+
+   double slDist = MathAbs(bid - g_slPrice);
+   double tpDist = MathMax(MathAbs(g_tp1Price - bid), MathAbs(g_tp2Price - bid));
+   bool longSide = (g_slPrice < bid);
+
+   if(longSide)
+   {
+      if(slDist > maxDn)
+         slDist = maxDn;
+      if(tpDist > maxUp)
+         tpDist = maxUp;
+   }
+   else
+   {
+      if(slDist > maxUp)
+         slDist = maxUp;
+      if(tpDist > maxDn)
+         tpDist = maxDn;
+   }
+
+   if(slDist < TickSize() * 5.0)
+      slDist = TickSize() * 5.0;
+   if(tpDist < slDist * 1.2)
+      tpDist = slDist * 1.2;
+
+   g_entryPrice = NormalizePrice(bid);
+   if(longSide)
+   {
+      g_slPrice = NormalizePrice(bid - slDist);
+      g_tp1Price = NormalizePrice(bid + tpDist * 0.6);
+      g_tp2Price = NormalizePrice(bid + tpDist);
+   }
+   else
+   {
+      g_slPrice = NormalizePrice(bid + slDist);
+      g_tp1Price = NormalizePrice(bid - tpDist * 0.6);
+      g_tp2Price = NormalizePrice(bid - tpDist);
+   }
 }
 
 // 把内存里的价格写回图表线。自动翻转 TP 方向后需要调用。
@@ -401,9 +486,237 @@ bool YToPrice(const int y, double &price)
 }
 
 // 鼠标是否点在左上角面板上。点面板时不要开始拖线。
+int PanelHeight()
+{
+   return g_panelCollapsed ? 118 : PANEL_H;
+}
+
 bool MouseOnPanel(const int x, const int y)
 {
-   return (x >= PANEL_X && x <= PANEL_X + PANEL_W && y >= PANEL_Y && y <= PANEL_Y + PANEL_H);
+   return (x >= PANEL_X && x <= PANEL_X + PANEL_W && y >= PANEL_Y && y <= PANEL_Y + PanelHeight());
+}
+
+bool PointInRect(const int x, const int y, const int left, const int top, const int w, const int h)
+{
+   return (x >= left && x <= left + w && y >= top && y <= top + h);
+}
+
+bool MouseOnRiskZone(const int x, const int y)
+{
+   if(g_panelCollapsed)
+      return PointInRect(x, y, PANEL_X, PANEL_Y + 28, PANEL_W, 24);
+   return PointInRect(x, y, PANEL_X, PANEL_Y + 68, PANEL_W, 24);
+}
+
+bool MouseOnPendingZone(const int x, const int y)
+{
+   if(g_panelCollapsed)
+      return PointInRect(x, y, PANEL_X + 12, PANEL_Y + 54, 244, 28);
+   if(PointInRect(x, y, PANEL_X, PANEL_Y + 226, PANEL_W, 24))
+      return true;   // 挂单盈亏比
+   if(PointInRect(x, y, PANEL_X, PANEL_Y + 270, PANEL_W, 24))
+      return true;   // 挂单手数
+   if(PointInRect(x, y, PANEL_X + 12, PANEL_Y + 338, 244, 26))
+      return true;   // 挂单按钮
+   if(PointInRect(x, y, PANEL_X + 12, PANEL_Y + 368, 244, 24))
+      return true;   // 有效时间
+   return false;
+}
+
+void ShowPanelObject(const string suffix, const bool visible)
+{
+   string name = Obj(suffix);
+   if(ObjectFind(0, name) < 0)
+      return;
+   ObjectSetInteger(0, name, OBJPROP_TIMEFRAMES, visible ? OBJ_ALL_PERIODS : OBJ_NO_PERIODS);
+}
+
+void MovePanelObject(const string suffix, const int x, const int y)
+{
+   string name = Obj(suffix);
+   if(ObjectFind(0, name) < 0)
+      return;
+   ObjectSetInteger(0, name, OBJPROP_XDISTANCE, x);
+   ObjectSetInteger(0, name, OBJPROP_YDISTANCE, y);
+}
+
+// 收起时只留标题、风险、买卖和挂单；展开时恢复完整面板。
+void ApplyPanelMode()
+{
+   string extras[] =
+   {
+      "SUB","L_EQ","V_EQ","L_MONEY","V_MONEY","L_SL","V_SL","L_DIST","V_DIST",
+      "L_BUYLOT","V_BUYLOT","L_SELLLOT","V_SELLLOT","L_RR","V_RR","L_PENDRR","V_PENDRR",
+      "L_SPREAD","V_SPREAD","L_PENDLOT","V_PENDLOT","RISK_DN","RISK_UP","EXPIRY",
+      "PARTIAL","BE","PCT_DN","V_PCT","PCT_UP","RESET","CLOSE","ADOPT"
+   };
+
+   ObjectSetInteger(0, Obj("BG"), OBJPROP_YSIZE, PanelHeight());
+   ObjectSetString(0, Obj("FOLD"), OBJPROP_TEXT, g_panelCollapsed ? "展开" : "收起");
+
+   for(int i = 0; i < ArraySize(extras); i++)
+      ShowPanelObject(extras[i], !g_panelCollapsed);
+
+   ShowPanelObject("L_RISK", true);
+   ShowPanelObject("V_RISK", true);
+   ShowPanelObject("BUY", true);
+   ShowPanelObject("SELL", true);
+   ShowPanelObject("PENDING", true);
+   ShowPanelObject("STATUS", true);
+
+   if(g_panelCollapsed)
+   {
+      MovePanelObject("L_RISK", PANEL_X + 12, PANEL_Y + 30);
+      MovePanelObject("V_RISK", PANEL_X + 70, PANEL_Y + 30);
+      MovePanelObject("BUY", PANEL_X + 12, PANEL_Y + 54);
+      MovePanelObject("SELL", PANEL_X + 92, PANEL_Y + 54);
+      MovePanelObject("PENDING", PANEL_X + 172, PANEL_Y + 54);
+      ObjectSetInteger(0, Obj("BUY"), OBJPROP_XSIZE, 74);
+      ObjectSetInteger(0, Obj("SELL"), OBJPROP_XSIZE, 74);
+      ObjectSetInteger(0, Obj("PENDING"), OBJPROP_XSIZE, 84);
+      ObjectSetInteger(0, Obj("BUY"), OBJPROP_YSIZE, 26);
+      ObjectSetInteger(0, Obj("SELL"), OBJPROP_YSIZE, 26);
+      MovePanelObject("STATUS", PANEL_X + 12, PANEL_Y + 86);
+   }
+   else
+   {
+      MovePanelObject("L_RISK", PANEL_X + 12, PANEL_Y + 72);
+      MovePanelObject("V_RISK", PANEL_X + 148, PANEL_Y + 72);
+      MovePanelObject("BUY", PANEL_X + 12, PANEL_Y + 302);
+      MovePanelObject("SELL", PANEL_X + 138, PANEL_Y + 302);
+      MovePanelObject("PENDING", PANEL_X + 12, PANEL_Y + 338);
+      ObjectSetInteger(0, Obj("BUY"), OBJPROP_XSIZE, 118);
+      ObjectSetInteger(0, Obj("SELL"), OBJPROP_XSIZE, 118);
+      ObjectSetInteger(0, Obj("PENDING"), OBJPROP_XSIZE, 244);
+      ObjectSetInteger(0, Obj("BUY"), OBJPROP_YSIZE, 32);
+      ObjectSetInteger(0, Obj("SELL"), OBJPROP_YSIZE, 32);
+      ObjectSetInteger(0, Obj("PENDING"), OBJPROP_YSIZE, 26);
+      MovePanelObject("STATUS", PANEL_X + 12, PANEL_Y + 484);
+   }
+}
+
+void RememberChartScale()
+{
+   g_savedScale = (int)ChartGetInteger(0, CHART_SCALE);
+}
+
+void RestoreChartScale()
+{
+   ChartSetInteger(0, CHART_SCALE, g_savedScale);
+   ChartRedraw(0);
+}
+
+void HandlePanelWheel(const int delta)
+{
+   if(!MouseOnPanel(g_mouseX, g_mouseY))
+      return;
+
+   // 鼠标在面板上滚轮时，先把图表缩放恢复回去，避免滚轮传到图表。
+   RestoreChartScale();
+
+   int steps = delta / 120;
+   if(steps == 0)
+      steps = (delta > 0 ? 1 : -1);
+
+   if(MouseOnRiskZone(g_mouseX, g_mouseY))
+   {
+      g_riskPercent = ClampRisk(g_riskPercent + steps * 0.1);
+      SaveState();
+      UpdatePanel();
+      RestoreChartScale();
+      return;
+   }
+
+   if(MouseOnPendingZone(g_mouseX, g_mouseY))
+   {
+      g_pendingExpiry += (steps > 0 ? 1 : -1);
+      if(g_pendingExpiry > 4)
+         g_pendingExpiry = 4;
+      if(g_pendingExpiry < 0)
+         g_pendingExpiry = 0;
+      SaveState();
+      UpdatePanel();
+      RestoreChartScale();
+   }
+}
+
+int HandleX()
+{
+   int width = (int)ChartGetInteger(0, CHART_WIDTH_IN_PIXELS);
+   int x = width - 70;
+   if(x < PANEL_X + PANEL_W + 8)
+      x = PANEL_X + PANEL_W + 8;
+   return x;
+}
+
+void UpdateDragHandle(const string name, const double price, const color clr, const string text)
+{
+   string obj = Obj(name);
+   int y = PriceToY(price);
+   if(y < 0)
+      return;
+
+   if(ObjectFind(0, obj) < 0)
+      ObjectCreate(0, obj, OBJ_BUTTON, 0, 0, 0);
+
+   ObjectSetInteger(0, obj, OBJPROP_CORNER, CORNER_LEFT_UPPER);
+   ObjectSetInteger(0, obj, OBJPROP_XDISTANCE, HandleX());
+   ObjectSetInteger(0, obj, OBJPROP_YDISTANCE, y - 9);
+   ObjectSetInteger(0, obj, OBJPROP_XSIZE, 54);
+   ObjectSetInteger(0, obj, OBJPROP_YSIZE, 18);
+   ObjectSetInteger(0, obj, OBJPROP_BGCOLOR, clr);
+   ObjectSetInteger(0, obj, OBJPROP_COLOR, clrBlack);
+   ObjectSetInteger(0, obj, OBJPROP_BORDER_COLOR, clr);
+   ObjectSetInteger(0, obj, OBJPROP_FONTSIZE, 8);
+   ObjectSetString(0, obj, OBJPROP_FONT, "Microsoft YaHei");
+   ObjectSetString(0, obj, OBJPROP_TEXT, text);
+   ObjectSetInteger(0, obj, OBJPROP_STATE, false);
+   ObjectSetInteger(0, obj, OBJPROP_SELECTABLE, false);
+   ObjectSetInteger(0, obj, OBJPROP_HIDDEN, false);
+   ObjectSetInteger(0, obj, OBJPROP_ZORDER, 15);
+}
+
+void UpdateDragHandles()
+{
+   UpdateDragHandle("SLH", g_slPrice, clrTomato, "SL");
+   UpdateDragHandle("TP1H", g_tp1Price, clrLimeGreen, "TP1");
+   UpdateDragHandle("TP2H", g_tp2Price, clrDodgerBlue, "TP2");
+   UpdateDragHandle("ENTRYH", g_entryPrice, clrGold, "入场");
+}
+
+bool PointOnHandle(const int mouseX, const int mouseY, const double price)
+{
+   int y = PriceToY(price);
+   if(y < 0)
+      return false;
+   int x = HandleX();
+   return (mouseX >= x && mouseX <= x + 54 && mouseY >= y - 9 && mouseY <= y + 9);
+}
+
+// 只有点在右侧操作块上才开始拖。返回 1=SL，2=TP1，3=TP2，4=入场，0=没点中。
+int HitTestHandle(const int mouseX, const int mouseY)
+{
+   int best = 0;
+   int bestDist = 100000;
+   double prices[4];
+   prices[0] = g_slPrice;
+   prices[1] = g_tp1Price;
+   prices[2] = g_tp2Price;
+   prices[3] = g_entryPrice;
+
+   for(int i = 0; i < 4; i++)
+   {
+      if(!PointOnHandle(mouseX, mouseY, prices[i]))
+         continue;
+      int y = PriceToY(prices[i]);
+      int d = MathAbs(mouseY - y);
+      if(d < bestDist)
+      {
+         bestDist = d;
+         best = i + 1;
+      }
+   }
+   return best;
 }
 
 // 鼠标靠近哪条线。返回 1=SL，2=TP1，3=TP2，0=都没靠近。
@@ -485,6 +798,7 @@ void MoveDraggedLine(const int mouseY)
 
    price = NormalizePrice(price);
    ObjectSetDouble(0, DragLineName(g_dragging), OBJPROP_PRICE, price);
+   UpdateDragHandles();
 
    if(g_dragging == 1)
       g_slPrice = price;
@@ -604,6 +918,7 @@ void CreatePanel()
    RectLabel(Obj("BG"), PANEL_X, PANEL_Y, PANEL_W, PANEL_H, C'18,22,30', C'70,82,104');
    ObjectSetString(0, Obj("BG"), OBJPROP_TEXT, "Risk Manager 面板");
    TextLabel(Obj("TITLE"), PANEL_X + 12, PANEL_Y + 8, "RISK MANAGER", clrWhite, 12);
+   Button(Obj("FOLD"), PANEL_X + 158, PANEL_Y + 6, 46, 18, "收起", C'40,48,64', clrWhite);
    Button(Obj("EXIT"), PANEL_X + 210, PANEL_Y + 6, 46, 18, "关闭", C'70,54,28', clrWhite);
    TextLabel(Obj("SUB"), PANEL_X + 12, PANEL_Y + 28, "净值风险 · 拖线算手数", clrSilver, 8);
 
@@ -629,8 +944,11 @@ void CreatePanel()
    TextLabel(Obj("L_SELLLOT"), PANEL_X + 12, y, "Sell 手数", clrSilver, 9);
    TextLabel(Obj("V_SELLLOT"), PANEL_X + 118, y, "-", clrTomato, 10);
    y += ROW_H;
-   TextLabel(Obj("L_RR"), PANEL_X + 12, y, "盈亏比", clrSilver, 9);
+   TextLabel(Obj("L_RR"), PANEL_X + 12, y, "市价盈亏比", clrSilver, 9);
    TextLabel(Obj("V_RR"), PANEL_X + 118, y, "-", clrWhite, 9);
+   y += ROW_H;
+   TextLabel(Obj("L_PENDRR"), PANEL_X + 12, y, "挂单盈亏比", clrSilver, 9);
+   TextLabel(Obj("V_PENDRR"), PANEL_X + 118, y, "-", clrWhite, 9);
    y += ROW_H;
    TextLabel(Obj("L_SPREAD"), PANEL_X + 12, y, "点差", clrSilver, 9);
    TextLabel(Obj("V_SPREAD"), PANEL_X + 118, y, "-", clrWhite, 9);
@@ -641,21 +959,23 @@ void CreatePanel()
    Button(Obj("RISK_DN"), PANEL_X + 118, PANEL_Y + 70, 24, 20, "-", C'40,48,64', clrWhite);
    Button(Obj("RISK_UP"), PANEL_X + 228, PANEL_Y + 70, 24, 20, "+", C'40,48,64', clrWhite);
 
-   Button(Obj("BUY"), PANEL_X + 12, PANEL_Y + 280, 118, 32, "BUY", C'18,132,78', clrWhite);
-   Button(Obj("SELL"), PANEL_X + 138, PANEL_Y + 280, 118, 32, "SELL", C'176,52,52', clrWhite);
-   Button(Obj("PENDING"), PANEL_X + 12, PANEL_Y + 316, 244, 26, "挂单", C'36,64,96', clrWhite);
+   Button(Obj("BUY"), PANEL_X + 12, PANEL_Y + 302, 118, 32, "BUY", C'18,132,78', clrWhite);
+   Button(Obj("SELL"), PANEL_X + 138, PANEL_Y + 302, 118, 32, "SELL", C'176,52,52', clrWhite);
+   Button(Obj("PENDING"), PANEL_X + 12, PANEL_Y + 338, 244, 26, "挂单", C'36,64,96', clrWhite);
+   Button(Obj("EXPIRY"), PANEL_X + 12, PANEL_Y + 368, 244, 24, "有效时间: 一直有效", C'40,48,64', clrWhite);
 
-   Button(Obj("PARTIAL"), PANEL_X + 12, PANEL_Y + 348, 118, 24, "部分止盈: 开", C'40,48,64', clrWhite);
-   Button(Obj("BE"), PANEL_X + 138, PANEL_Y + 348, 118, 24, "TP1后保本: 开", C'40,48,64', clrWhite);
-   Button(Obj("PCT_DN"), PANEL_X + 12, PANEL_Y + 378, 24, 22, "-", C'40,48,64', clrWhite);
-   TextLabel(Obj("V_PCT"), PANEL_X + 44, PANEL_Y + 380, "TP1 平 50%", clrWhite, 9);
-   Button(Obj("PCT_UP"), PANEL_X + 138, PANEL_Y + 378, 24, 22, "+", C'40,48,64', clrWhite);
-   Button(Obj("RESET"), PANEL_X + 170, PANEL_Y + 378, 86, 22, "重置线", C'40,48,64', clrWhite);
-   Button(Obj("CLOSE"), PANEL_X + 12, PANEL_Y + 406, 118, 22, "平掉持仓", C'70,54,28', clrWhite);
-   Button(Obj("ADOPT"), PANEL_X + 138, PANEL_Y + 406, 118, 22, "接管持仓", C'36,64,96', clrWhite);
+   Button(Obj("PARTIAL"), PANEL_X + 12, PANEL_Y + 398, 118, 24, "部分止盈: 开", C'40,48,64', clrWhite);
+   Button(Obj("BE"), PANEL_X + 138, PANEL_Y + 398, 118, 24, "TP1后保本: 开", C'40,48,64', clrWhite);
+   Button(Obj("PCT_DN"), PANEL_X + 12, PANEL_Y + 428, 24, 22, "-", C'40,48,64', clrWhite);
+   TextLabel(Obj("V_PCT"), PANEL_X + 44, PANEL_Y + 430, "TP1 平 50%", clrWhite, 9);
+   Button(Obj("PCT_UP"), PANEL_X + 138, PANEL_Y + 428, 24, 22, "+", C'40,48,64', clrWhite);
+   Button(Obj("RESET"), PANEL_X + 170, PANEL_Y + 428, 86, 22, "重置线", C'40,48,64', clrWhite);
+   Button(Obj("CLOSE"), PANEL_X + 12, PANEL_Y + 456, 118, 22, "平掉持仓", C'70,54,28', clrWhite);
+   Button(Obj("ADOPT"), PANEL_X + 138, PANEL_Y + 456, 118, 22, "接管持仓", C'36,64,96', clrWhite);
 
-   TextLabel(Obj("STATUS"), PANEL_X + 12, PANEL_Y + 434, g_status, clrSilver, 8);
+   TextLabel(Obj("STATUS"), PANEL_X + 12, PANEL_Y + 484, g_status, clrSilver, 8);
    g_panelReady = true;
+   ApplyPanelMode();
 }
 
 //+------------------------------------------------------------------+
@@ -718,6 +1038,7 @@ double RewardRisk(const bool isBuy, const double entry, const double sl, const d
 }
 
 bool DetectPending(ENUM_ORDER_TYPE &type, string &label);
+string PendingExpiryText();
 int CountManagedPositions();
 
 // 把若干像素换成价格距离，用来把文字抬到线的上方，避免被线从中间划过。
@@ -799,18 +1120,50 @@ void UpdatePanel()
    SetLabel(Obj("V_SELLLOT"), (sellLots > 0.0 ? DoubleToString(sellLots, VolumeDigits()) : "--"), (slAbove ? clrTomato : clrGray));
 
    string rrText = "TP1 -- / TP2 --";
+   double marketRr1 = 0.0;
+   double marketRr2 = 0.0;
    if(slBelow)
+   {
+      marketRr1 = rrBuy1;
+      marketRr2 = rrBuy2;
       rrText = "多  " + (rrBuy1 > 0.0 ? DoubleToString(rrBuy1, 2) : "--") + " / " + (rrBuy2 > 0.0 ? DoubleToString(rrBuy2, 2) : "--");
+   }
    else if(slAbove)
+   {
+      marketRr1 = rrSell1;
+      marketRr2 = rrSell2;
       rrText = "空  " + (rrSell1 > 0.0 ? DoubleToString(rrSell1, 2) : "--") + " / " + (rrSell2 > 0.0 ? DoubleToString(rrSell2, 2) : "--");
+   }
    SetLabel(Obj("V_RR"), rrText);
 
-   double rrBase = (g_entryPrice > 0.0 ? g_entryPrice : bid);
-   bool lineIsBuy = (g_slPrice > 0.0 && g_slPrice < rrBase);
-   double lineRr1 = RewardRisk(lineIsBuy, rrBase, g_slPrice, g_tp1Price);
-   double lineRr2 = RewardRisk(lineIsBuy, rrBase, g_slPrice, g_tp2Price);
-   UpdatePriceLabel("TP1LBL", g_tp1Price, "TP1  " + (lineRr1 > 0.0 ? DoubleToString(lineRr1, 2) + "R" : "--"), clrLimeGreen);
-   UpdatePriceLabel("TP2LBL", g_tp2Price, "TP2  " + (lineRr2 > 0.0 ? DoubleToString(lineRr2, 2) + "R" : "--"), clrDodgerBlue);
+   bool pendingBuySide = (g_slPrice > 0.0 && g_entryPrice > 0.0 && g_slPrice < g_entryPrice);
+   bool pendingSellSide = (g_slPrice > 0.0 && g_entryPrice > 0.0 && g_slPrice > g_entryPrice);
+   double pendingRr1 = 0.0;
+   double pendingRr2 = 0.0;
+   string pendingRrText = "TP1 -- / TP2 --";
+   if(pendingBuySide)
+   {
+      pendingRr1 = RewardRisk(true, g_entryPrice, g_slPrice, g_tp1Price);
+      pendingRr2 = RewardRisk(true, g_entryPrice, g_slPrice, g_tp2Price);
+      pendingRrText = "多  " + (pendingRr1 > 0.0 ? DoubleToString(pendingRr1, 2) : "--") + " / " + (pendingRr2 > 0.0 ? DoubleToString(pendingRr2, 2) : "--");
+   }
+   else if(pendingSellSide)
+   {
+      pendingRr1 = RewardRisk(false, g_entryPrice, g_slPrice, g_tp1Price);
+      pendingRr2 = RewardRisk(false, g_entryPrice, g_slPrice, g_tp2Price);
+      pendingRrText = "空  " + (pendingRr1 > 0.0 ? DoubleToString(pendingRr1, 2) : "--") + " / " + (pendingRr2 > 0.0 ? DoubleToString(pendingRr2, 2) : "--");
+   }
+   SetLabel(Obj("V_PENDRR"), pendingRrText);
+
+   string tp1Text = "TP1  市" + (marketRr1 > 0.0 ? DoubleToString(marketRr1, 2) + "R" : "--");
+   string tp2Text = "TP2  市" + (marketRr2 > 0.0 ? DoubleToString(marketRr2, 2) + "R" : "--");
+   if(pendingBuySide || pendingSellSide)
+   {
+      tp1Text += " 挂" + (pendingRr1 > 0.0 ? DoubleToString(pendingRr1, 2) + "R" : "--");
+      tp2Text += " 挂" + (pendingRr2 > 0.0 ? DoubleToString(pendingRr2, 2) + "R" : "--");
+   }
+   UpdatePriceLabel("TP1LBL", g_tp1Price, tp1Text, clrBlack);
+   UpdatePriceLabel("TP2LBL", g_tp2Price, tp2Text, clrBlack);
 
    color spreadClr = clrWhite;
    if(InpMaxSpreadPoints > 0 && spread > InpMaxSpreadPoints)
@@ -839,16 +1192,18 @@ void UpdatePanel()
       SetLabel(Obj("V_PENDLOT"), lotText + "  " + pendingName, pendingBuy ? clrLimeGreen : clrTomato);
       ObjectSetString(0, Obj("PENDING"), OBJPROP_TEXT, pendingName + "  " + lotText);
       ObjectSetInteger(0, Obj("PENDING"), OBJPROP_BGCOLOR, pendingBuy ? C'18,96,72' : C'120,48,48');
-      UpdatePriceLabel("ENTRYLBL", g_entryPrice, "入场  " + pendingName + "  " + lotText, clrGold);
+      UpdatePriceLabel("ENTRYLBL", g_entryPrice, "入场  " + pendingName + "  " + lotText, clrBlack);
    }
    else
    {
       SetLabel(Obj("V_PENDLOT"), "--", clrGray);
       ObjectSetString(0, Obj("PENDING"), OBJPROP_TEXT, "挂单");
       ObjectSetInteger(0, Obj("PENDING"), OBJPROP_BGCOLOR, C'36,64,96');
-      UpdatePriceLabel("ENTRYLBL", g_entryPrice > 0.0 ? g_entryPrice : bid, "入场  拖离现价后挂单", clrGold);
+      UpdatePriceLabel("ENTRYLBL", g_entryPrice > 0.0 ? g_entryPrice : bid, "入场  拖离现价后挂单", clrBlack);
    }
+   ObjectSetString(0, Obj("EXPIRY"), OBJPROP_TEXT, "有效时间: " + PendingExpiryText());
 
+   UpdateDragHandles();
    ChartRedraw(0);
 }
 
@@ -1161,6 +1516,63 @@ bool HasOurPending()
    return false;
 }
 
+string PendingExpiryText()
+{
+   if(g_pendingExpiry == 1)
+      return "15分钟";
+   if(g_pendingExpiry == 2)
+      return "1小时";
+   if(g_pendingExpiry == 3)
+      return "4小时";
+   if(g_pendingExpiry == 4)
+      return "当天";
+   return "一直有效";
+}
+
+bool BuildPendingExpiry(ENUM_ORDER_TYPE_TIME &typeTime, datetime &expiration, string &reason)
+{
+   typeTime = ORDER_TIME_GTC;
+   expiration = 0;
+   int mode = (int)SymbolInfoInteger(_Symbol, SYMBOL_EXPIRATION_MODE);
+
+   if(g_pendingExpiry == 0)
+   {
+      if((mode & SYMBOL_EXPIRATION_GTC) == 0 && mode != 0)
+      {
+         reason = "该品种不支持一直有效的挂单";
+         return false;
+      }
+      return true;
+   }
+
+   if(g_pendingExpiry == 4)
+   {
+      if((mode & SYMBOL_EXPIRATION_DAY) == 0)
+      {
+         reason = "该品种不支持当天有效的挂单";
+         return false;
+      }
+      typeTime = ORDER_TIME_DAY;
+      return true;
+   }
+
+   if((mode & SYMBOL_EXPIRATION_SPECIFIED) == 0)
+   {
+      reason = "该品种不支持指定到期时间的挂单";
+      return false;
+   }
+
+   int minutes = 15;
+   if(g_pendingExpiry == 2)
+      minutes = 60;
+   else if(g_pendingExpiry == 3)
+      minutes = 240;
+
+   typeTime = ORDER_TIME_SPECIFIED;
+   expiration = TimeCurrent() + minutes * 60;
+   return true;
+}
+
 bool SendPending(const ENUM_ORDER_TYPE type, const double volume, const double price, const double sl, const double tp, ulong &orderTicket)
 {
    orderTicket = 0;
@@ -1177,7 +1589,12 @@ bool SendPending(const ENUM_ORDER_TYPE type, const double volume, const double p
    req.sl           = sl;
    req.tp           = tp;
    req.deviation    = InpSlippage;
-   req.type_time    = ORDER_TIME_GTC;
+   string expiryReason = "";
+   if(!BuildPendingExpiry(req.type_time, req.expiration, expiryReason))
+   {
+      SetStatus(expiryReason);
+      return false;
+   }
    req.comment      = InpComment;
    req.type_filling = ORDER_FILLING_RETURN;
 
@@ -1251,7 +1668,8 @@ void PlacePending()
 
    RememberPendingOrder(orderTicket);
    SaveState();
-   SetStatus(label + " 已挂出 " + DoubleToString(lots, VolumeDigits()) + " 手  入场 " + DoubleToString(entry, _Digits));
+   SetStatus(label + " 已挂出 " + DoubleToString(lots, VolumeDigits()) + " 手  入场 " + DoubleToString(entry, _Digits)
+             + "  有效 " + PendingExpiryText());
    UpdatePanel();
 }
 
@@ -1762,9 +2180,10 @@ void ResetLines()
    g_tp2Price = 0.0;
    g_entryPrice = 0.0;
    EnsureDefaultLines();
+   FitLinesIntoView();
    DrawTradeLines();
    SaveState();
-   SetStatus("已按当前价格重置 SL / TP 线");
+   SetStatus("已按当前屏幕范围重置 SL / TP 线");
    UpdatePanel();
 }
 
@@ -1772,9 +2191,9 @@ void ResetLines()
 void HandleClick(const string name)
 {
    if(name == Obj("RISK_DN"))
-      g_riskPercent = ClampRisk(g_riskPercent - InpRiskStep);
+      g_riskPercent = ClampRisk(g_riskPercent - 0.1);
    else if(name == Obj("RISK_UP"))
-      g_riskPercent = ClampRisk(g_riskPercent + InpRiskStep);
+      g_riskPercent = ClampRisk(g_riskPercent + 0.1);
    else if(name == Obj("PCT_DN"))
       g_tp1ClosePercent = ClampPercent(g_tp1ClosePercent - 10.0);
    else if(name == Obj("PCT_UP"))
@@ -1789,6 +2208,12 @@ void HandleClick(const string name)
       PlaceOrder(false);
    else if(name == Obj("PENDING"))
       PlacePending();
+   else if(name == Obj("EXPIRY"))
+   {
+      g_pendingExpiry++;
+      if(g_pendingExpiry > 4)
+         g_pendingExpiry = 0;
+   }
    else if(name == Obj("CLOSE"))
       CloseManagedPositions();
    else if(name == Obj("ADOPT"))
@@ -1801,11 +2226,14 @@ void HandleClick(const string name)
    }
    else if(name == Obj("RESET"))
       ResetLines();
+   else if(name == Obj("FOLD"))
+      g_panelCollapsed = !g_panelCollapsed;
 
    // 按钮点完后要把按下状态弹回去，否则会一直显示为按下。
    ObjectSetInteger(0, name, OBJPROP_STATE, false);
    SaveState();
    UpdatePanel();
+   ApplyPanelMode();
 }
 
 //+------------------------------------------------------------------+
@@ -1825,6 +2253,8 @@ int OnInit()
    ResetLinesIfSymbolMismatch();
    g_mouseScroll = (bool)ChartGetInteger(0, CHART_MOUSE_SCROLL);
    ChartSetInteger(0, CHART_EVENT_MOUSE_MOVE, true);  // 打开鼠标移动事件，拖线时手数能跟着变
+   ChartSetInteger(0, CHART_EVENT_MOUSE_WHEEL, true); // 打开滚轮事件，面板上滚轮改设置
+   RememberChartScale();
    ChartSetInteger(0, CHART_FOREGROUND, false);       // 让线和面板显示在 K 线前面
 
    // 先清掉上次留下的面板和线，再重新画，避免旧对象残留。
@@ -1834,7 +2264,7 @@ int OnInit()
    CreatePanel();
    EventSetMillisecondTimer(200);                     // 即使暂时没有新报价，也每 0.2 秒刷新一次
    UpdatePanel();
-   SetStatus("就绪：" + _Symbol + "  在线上按下左键再拖动");
+   SetStatus("就绪：" + _Symbol + "  只拖右侧色块来移动线");
    return INIT_SUCCEEDED;
 }
 
@@ -1904,6 +2334,15 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
    {
       int mouseX = (int)lparam;
       int mouseY = (int)dparam;
+      g_mouseX = mouseX;
+      g_mouseY = mouseY;
+      RememberChartScale();
+      bool onPanel = MouseOnPanel(mouseX, mouseY);
+      if(onPanel && !g_hoverPanel && g_dragging == 0)
+         ChartSetInteger(0, CHART_MOUSE_SCROLL, false);
+      if(!onPanel && g_hoverPanel && g_dragging == 0)
+         ChartSetInteger(0, CHART_MOUSE_SCROLL, g_mouseScroll);
+      g_hoverPanel = onPanel;
       int buttons = (int)StringToInteger(sparam);
       bool leftDown = ((buttons & 1) == 1);
       bool leftJustPressed = (leftDown && !g_leftWasDown);
@@ -1911,7 +2350,8 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
       if(leftJustPressed && g_dragging == 0 && !MouseOnPanel(mouseX, mouseY))
       {
          SyncLinesFromChart();
-         int hit = HitTestLine(mouseY);
+         UpdateDragHandles();
+         int hit = HitTestHandle(mouseX, mouseY);
          if(hit != 0)
             BeginDrag(hit);
       }
@@ -1931,6 +2371,13 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
    // 有的时候松开鼠标只会收到 CLICK，这里补一次结束拖动。
    if(id == CHARTEVENT_CLICK)
       EndDrag();
+
+   if(id == CHARTEVENT_MOUSE_WHEEL)
+   {
+      g_mouseX = (int)(short)lparam;
+      g_mouseY = (int)(short)(lparam >> 16);
+      HandlePanelWheel((int)dparam);
+   }
 }
 
 // 挂单成交后，把下单时记下的 TP1 / TP2 交给新持仓。
