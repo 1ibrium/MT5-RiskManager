@@ -16,7 +16,7 @@
 
 #property copyright   "Risk Manager, MIT License"
 #property link        ""
-#property version     "1.18"
+#property version     "1.20"
 #property description "按账户净值百分比计算手数。拖动止损线后实时更新手数，点击 Buy / Sell 下单。"
 #property description "支持 TP1 部分平仓，剩余仓位可推到保本，再由 TP2 离场。"
 
@@ -28,7 +28,7 @@
 #define PANEL_X         12     // 面板左边距
 #define PANEL_Y         28     // 面板上边距
 #define PANEL_W         268    // 面板宽度
-#define PANEL_H         514    // 面板高度
+#define PANEL_H         498    // 面板高度
 #define ROW_H           22     // 面板里每一行文字的高度
 
 //+------------------------------------------------------------------+
@@ -81,6 +81,7 @@ int    g_mouseX          = 0;      // 最近一次鼠标位置，滚轮事件里
 int    g_mouseY          = 0;
 int    g_savedScale      = 2;      // 滚轮前的图表缩放，用来挡住图表跟着缩放
 bool   g_hoverPanel      = false;
+bool   g_objectsReady    = false;  // OnInit 画完对象后才允许“删对象就卸载”，避免启动清理时自己把自己卸掉
 
 //+------------------------------------------------------------------+
 //| 小工具函数                                                        |
@@ -191,9 +192,7 @@ double NormalizeVolumeDown(double volume)
 double ClampRisk(const double value)
 {
    double v = MathRound(value * 10.0) / 10.0;
-   double minRisk = MathMin(InpMinRiskPercent, 0.1);
-   if(minRisk < 0.1)
-      minRisk = 0.1;
+   double minRisk = MathMax(InpMinRiskPercent, 0.1);
    if(v < minRisk)
       v = minRisk;
    if(v > InpMaxRiskPercent)
@@ -505,20 +504,18 @@ bool MouseOnRiskZone(const int x, const int y)
 {
    if(g_panelCollapsed)
       return PointInRect(x, y, PANEL_X, PANEL_Y + 28, PANEL_W, 24);
-   return PointInRect(x, y, PANEL_X, PANEL_Y + 68, PANEL_W, 24);
+   return PointInRect(x, y, PANEL_X, PANEL_Y + 50, PANEL_W, 24);
 }
 
 bool MouseOnPendingZone(const int x, const int y)
 {
    if(g_panelCollapsed)
       return PointInRect(x, y, PANEL_X + 12, PANEL_Y + 54, 244, 28);
-   if(PointInRect(x, y, PANEL_X, PANEL_Y + 226, PANEL_W, 24))
+   if(PointInRect(x, y, PANEL_X, PANEL_Y + 186, PANEL_W, 24))
       return true;   // 挂单盈亏比
-   if(PointInRect(x, y, PANEL_X, PANEL_Y + 270, PANEL_W, 24))
-      return true;   // 挂单手数
-   if(PointInRect(x, y, PANEL_X + 12, PANEL_Y + 338, 244, 26))
+   if(PointInRect(x, y, PANEL_X + 12, PANEL_Y + 294, 244, 26))
       return true;   // 挂单按钮
-   if(PointInRect(x, y, PANEL_X + 12, PANEL_Y + 368, 244, 24))
+   if(PointInRect(x, y, PANEL_X + 12, PANEL_Y + 352, 244, 24))
       return true;   // 有效时间
    return false;
 }
@@ -545,9 +542,9 @@ void ApplyPanelMode()
 {
    string extras[] =
    {
-      "SUB","L_EQ","V_EQ","L_MONEY","V_MONEY","L_SL","V_SL","L_DIST","V_DIST",
+      "L_EQ","V_EQ","L_MONEY","V_MONEY","L_SL","V_SL","L_DIST","V_DIST",
       "L_BUYLOT","V_BUYLOT","L_SELLLOT","V_SELLLOT","L_RR","V_RR","L_PENDRR","V_PENDRR",
-      "L_SPREAD","V_SPREAD","L_PENDLOT","V_PENDLOT","RISK_DN","RISK_UP","EXPIRY",
+      "L_SPREAD","V_SPREAD","RISK_DN","RISK_UP","R2","EXPIRY",
       "PARTIAL","BE","PCT_DN","V_PCT","PCT_UP","RESET","CLOSE","ADOPT"
    };
 
@@ -580,18 +577,18 @@ void ApplyPanelMode()
    }
    else
    {
-      MovePanelObject("L_RISK", PANEL_X + 12, PANEL_Y + 72);
-      MovePanelObject("V_RISK", PANEL_X + 148, PANEL_Y + 72);
-      MovePanelObject("BUY", PANEL_X + 12, PANEL_Y + 302);
-      MovePanelObject("SELL", PANEL_X + 138, PANEL_Y + 302);
-      MovePanelObject("PENDING", PANEL_X + 12, PANEL_Y + 338);
+      MovePanelObject("L_RISK", PANEL_X + 12, PANEL_Y + 54);
+      MovePanelObject("V_RISK", PANEL_X + 148, PANEL_Y + 54);
+      MovePanelObject("BUY", PANEL_X + 12, PANEL_Y + 258);
+      MovePanelObject("SELL", PANEL_X + 138, PANEL_Y + 258);
+      MovePanelObject("PENDING", PANEL_X + 12, PANEL_Y + 294);
       ObjectSetInteger(0, Obj("BUY"), OBJPROP_XSIZE, 118);
       ObjectSetInteger(0, Obj("SELL"), OBJPROP_XSIZE, 118);
       ObjectSetInteger(0, Obj("PENDING"), OBJPROP_XSIZE, 244);
       ObjectSetInteger(0, Obj("BUY"), OBJPROP_YSIZE, 32);
       ObjectSetInteger(0, Obj("SELL"), OBJPROP_YSIZE, 32);
       ObjectSetInteger(0, Obj("PENDING"), OBJPROP_YSIZE, 26);
-      MovePanelObject("STATUS", PANEL_X + 12, PANEL_Y + 484);
+      MovePanelObject("STATUS", PANEL_X + 12, PANEL_Y + 468);
    }
 }
 
@@ -920,9 +917,8 @@ void CreatePanel()
    TextLabel(Obj("TITLE"), PANEL_X + 12, PANEL_Y + 8, "RISK MANAGER", clrWhite, 12);
    Button(Obj("FOLD"), PANEL_X + 158, PANEL_Y + 6, 46, 18, "收起", C'40,48,64', clrWhite);
    Button(Obj("EXIT"), PANEL_X + 210, PANEL_Y + 6, 46, 18, "关闭", C'70,54,28', clrWhite);
-   TextLabel(Obj("SUB"), PANEL_X + 12, PANEL_Y + 28, "净值风险 · 拖线算手数", clrSilver, 8);
 
-   int y = PANEL_Y + 50;
+   int y = PANEL_Y + 32;
    TextLabel(Obj("L_EQ"), PANEL_X + 12, y, "净值", clrSilver, 9);
    TextLabel(Obj("V_EQ"), PANEL_X + 118, y, "-", clrWhite, 9);
    y += ROW_H;
@@ -952,28 +948,26 @@ void CreatePanel()
    y += ROW_H;
    TextLabel(Obj("L_SPREAD"), PANEL_X + 12, y, "点差", clrSilver, 9);
    TextLabel(Obj("V_SPREAD"), PANEL_X + 118, y, "-", clrWhite, 9);
-   y += ROW_H;
-   TextLabel(Obj("L_PENDLOT"), PANEL_X + 12, y, "挂单手数", clrSilver, 9);
-   TextLabel(Obj("V_PENDLOT"), PANEL_X + 118, y, "--", clrGold, 10);
 
-   Button(Obj("RISK_DN"), PANEL_X + 118, PANEL_Y + 70, 24, 20, "-", C'40,48,64', clrWhite);
-   Button(Obj("RISK_UP"), PANEL_X + 228, PANEL_Y + 70, 24, 20, "+", C'40,48,64', clrWhite);
+   Button(Obj("RISK_DN"), PANEL_X + 118, PANEL_Y + 52, 24, 20, "-", C'40,48,64', clrWhite);
+   Button(Obj("RISK_UP"), PANEL_X + 228, PANEL_Y + 52, 24, 20, "+", C'40,48,64', clrWhite);
 
-   Button(Obj("BUY"), PANEL_X + 12, PANEL_Y + 302, 118, 32, "BUY", C'18,132,78', clrWhite);
-   Button(Obj("SELL"), PANEL_X + 138, PANEL_Y + 302, 118, 32, "SELL", C'176,52,52', clrWhite);
-   Button(Obj("PENDING"), PANEL_X + 12, PANEL_Y + 338, 244, 26, "挂单", C'36,64,96', clrWhite);
-   Button(Obj("EXPIRY"), PANEL_X + 12, PANEL_Y + 368, 244, 24, "有效时间: 一直有效", C'40,48,64', clrWhite);
+   Button(Obj("BUY"), PANEL_X + 12, PANEL_Y + 258, 118, 32, "BUY", C'18,132,78', clrWhite);
+   Button(Obj("SELL"), PANEL_X + 138, PANEL_Y + 258, 118, 32, "SELL", C'176,52,52', clrWhite);
+   Button(Obj("PENDING"), PANEL_X + 12, PANEL_Y + 294, 244, 26, "挂单", C'36,64,96', clrWhite);
+   Button(Obj("R2"), PANEL_X + 12, PANEL_Y + 324, 244, 24, "入场放到 2R", C'54,72,48', clrWhite);
+   Button(Obj("EXPIRY"), PANEL_X + 12, PANEL_Y + 352, 244, 24, "有效时间: 一直有效", C'40,48,64', clrWhite);
 
-   Button(Obj("PARTIAL"), PANEL_X + 12, PANEL_Y + 398, 118, 24, "部分止盈: 开", C'40,48,64', clrWhite);
-   Button(Obj("BE"), PANEL_X + 138, PANEL_Y + 398, 118, 24, "TP1后保本: 开", C'40,48,64', clrWhite);
-   Button(Obj("PCT_DN"), PANEL_X + 12, PANEL_Y + 428, 24, 22, "-", C'40,48,64', clrWhite);
-   TextLabel(Obj("V_PCT"), PANEL_X + 44, PANEL_Y + 430, "TP1 平 50%", clrWhite, 9);
-   Button(Obj("PCT_UP"), PANEL_X + 138, PANEL_Y + 428, 24, 22, "+", C'40,48,64', clrWhite);
-   Button(Obj("RESET"), PANEL_X + 170, PANEL_Y + 428, 86, 22, "重置线", C'40,48,64', clrWhite);
-   Button(Obj("CLOSE"), PANEL_X + 12, PANEL_Y + 456, 118, 22, "平掉持仓", C'70,54,28', clrWhite);
-   Button(Obj("ADOPT"), PANEL_X + 138, PANEL_Y + 456, 118, 22, "接管持仓", C'36,64,96', clrWhite);
+   Button(Obj("PARTIAL"), PANEL_X + 12, PANEL_Y + 382, 118, 24, "部分止盈: 开", C'40,48,64', clrWhite);
+   Button(Obj("BE"), PANEL_X + 138, PANEL_Y + 382, 118, 24, "TP1后保本: 开", C'40,48,64', clrWhite);
+   Button(Obj("PCT_DN"), PANEL_X + 12, PANEL_Y + 412, 24, 22, "-", C'40,48,64', clrWhite);
+   TextLabel(Obj("V_PCT"), PANEL_X + 44, PANEL_Y + 414, "TP1 平 50%", clrWhite, 9);
+   Button(Obj("PCT_UP"), PANEL_X + 138, PANEL_Y + 412, 24, 22, "+", C'40,48,64', clrWhite);
+   Button(Obj("RESET"), PANEL_X + 170, PANEL_Y + 412, 86, 22, "重置线", C'40,48,64', clrWhite);
+   Button(Obj("CLOSE"), PANEL_X + 12, PANEL_Y + 440, 118, 22, "平掉持仓", C'70,54,28', clrWhite);
+   Button(Obj("ADOPT"), PANEL_X + 138, PANEL_Y + 440, 118, 22, "接管持仓", C'36,64,96', clrWhite);
 
-   TextLabel(Obj("STATUS"), PANEL_X + 12, PANEL_Y + 484, g_status, clrSilver, 8);
+   TextLabel(Obj("STATUS"), PANEL_X + 12, PANEL_Y + 468, g_status, clrSilver, 8);
    g_panelReady = true;
    ApplyPanelMode();
 }
@@ -1189,14 +1183,12 @@ void UpdatePanel()
       bool pendingBuy = (pendingType == ORDER_TYPE_BUY_LIMIT || pendingType == ORDER_TYPE_BUY_STOP);
       double pendingLots = CalcLots(pendingBuy ? ORDER_TYPE_BUY : ORDER_TYPE_SELL, g_entryPrice, g_slPrice);
       string lotText = (pendingLots > 0.0 ? DoubleToString(pendingLots, VolumeDigits()) : "--");
-      SetLabel(Obj("V_PENDLOT"), lotText + "  " + pendingName, pendingBuy ? clrLimeGreen : clrTomato);
       ObjectSetString(0, Obj("PENDING"), OBJPROP_TEXT, pendingName + "  " + lotText);
       ObjectSetInteger(0, Obj("PENDING"), OBJPROP_BGCOLOR, pendingBuy ? C'18,96,72' : C'120,48,48');
       UpdatePriceLabel("ENTRYLBL", g_entryPrice, "入场  " + pendingName + "  " + lotText, clrBlack);
    }
    else
    {
-      SetLabel(Obj("V_PENDLOT"), "--", clrGray);
       ObjectSetString(0, Obj("PENDING"), OBJPROP_TEXT, "挂单");
       ObjectSetInteger(0, Obj("PENDING"), OBJPROP_BGCOLOR, C'36,64,96');
       UpdatePriceLabel("ENTRYLBL", g_entryPrice > 0.0 ? g_entryPrice : bid, "入场  拖离现价后挂单", clrBlack);
@@ -1503,19 +1495,6 @@ void CopyPendingToPosition(const ulong order, const ulong ticket)
    GlobalVariableDel(PendingOrderKey(order, "PART"));
 }
 
-bool HasOurPending()
-{
-   for(int i = OrdersTotal() - 1; i >= 0; i--)
-   {
-      ulong ticket = OrderGetTicket(i);
-      if(ticket == 0 || !OrderSelect(ticket))
-         continue;
-      if(OrderGetString(ORDER_SYMBOL) == _Symbol && OrderGetInteger(ORDER_MAGIC) == (long)InpMagic)
-         return true;
-   }
-   return false;
-}
-
 string PendingExpiryText()
 {
    if(g_pendingExpiry == 1)
@@ -1612,7 +1591,6 @@ void PlacePending()
    uint now = GetTickCount();
    if(g_lastTradeMs != 0 && (now - g_lastTradeMs) < 800)
       return;
-   g_lastTradeMs = now;
 
    string reason = "";
    if(!TerminalAllowsTrade(reason))
@@ -1636,10 +1614,18 @@ void PlacePending()
    double tp2 = NormalizePrice(g_tp2Price);
    double brokerTP = g_partialEnable ? tp2 : tp1;
 
-   if(!CheckEntryStops(isBuy, entry, sl, g_partialEnable ? tp1 : brokerTP, reason))
+   if(!CheckEntryStops(isBuy, entry, sl, g_partialEnable ? 0.0 : brokerTP, reason))
    {
       SetStatus(reason);
       return;
+   }
+   if(g_partialEnable)
+   {
+      if((isBuy && tp1 <= entry) || (!isBuy && tp1 >= entry))
+      {
+         SetStatus(isBuy ? "做多挂单时 TP1 必须高于入场价" : "做空挂单时 TP1 必须低于入场价");
+         return;
+      }
    }
    if(g_partialEnable && tp2 > 0.0)
    {
@@ -1662,6 +1648,7 @@ void PlacePending()
       return;
    }
 
+   g_lastTradeMs = GetTickCount();
    ulong orderTicket = 0;
    if(!SendPending(type, lots, entry, sl, brokerTP, orderTicket))
       return;
@@ -1873,9 +1860,11 @@ void ManageOpenTrades()
       bool hit = false;
 
       // 多单看 Bid 有没有涨到 TP1；空单看 Ask 有没有跌到 TP1。
-      if(ptype == POSITION_TYPE_BUY && bid >= tp1)
+      // TP1 必须在开仓价的盈利一侧，避免被拖到错误一侧后立刻误平仓。
+      double openPrice = PositionGetDouble(POSITION_PRICE_OPEN);
+      if(ptype == POSITION_TYPE_BUY && tp1 > openPrice && bid >= tp1)
          hit = true;
-      if(ptype == POSITION_TYPE_SELL && ask <= tp1)
+      if(ptype == POSITION_TYPE_SELL && tp1 < openPrice && ask <= tp1)
          hit = true;
       if(!hit)
          continue;
@@ -1936,6 +1925,40 @@ void ManageOpenTrades()
       if(ticket > 0 && !PositionSelectByTicket(ticket))
          ForgetTrade(ticket);
    }
+
+   // 挂单被手动撤掉或到期后，清掉当时记下的 RM.O.* 记录。
+   // 如果刚有成交、持仓还没接上记录，先不要删，避免成交瞬间把止盈设置清掉。
+   bool waitingFill = false;
+   for(int p = PositionsTotal() - 1; p >= 0; p--)
+   {
+      ulong posTicket = PositionGetTicket(p);
+      if(posTicket == 0 || !PositionSelectByTicket(posTicket))
+         continue;
+      if(PositionGetInteger(POSITION_MAGIC) != (long)InpMagic)
+         continue;
+      if(PositionGetString(POSITION_SYMBOL) != _Symbol)
+         continue;
+      if(!GlobalVariableCheck(TicketKey(posTicket, "TP1")))
+         waitingFill = true;
+   }
+   total = GlobalVariablesTotal();
+   for(int n = total - 1; n >= 0 && !waitingFill; n--)
+   {
+      string orderName = GlobalVariableName(n);
+      if(StringFind(orderName, "RM.O.") != 0)
+         continue;
+      if(StringFind(orderName, ".TP1") < 0)
+         continue;
+      string orderText = StringSubstr(orderName, 5, StringLen(orderName) - 5 - 4);
+      ulong orderTicket = (ulong)StringToInteger(orderText);
+      if(orderTicket == 0 || OrderSelect(orderTicket))
+         continue;
+      GlobalVariableDel(PendingOrderKey(orderTicket, "TP1"));
+      GlobalVariableDel(PendingOrderKey(orderTicket, "TP2"));
+      GlobalVariableDel(PendingOrderKey(orderTicket, "PCT"));
+      GlobalVariableDel(PendingOrderKey(orderTicket, "BE"));
+      GlobalVariableDel(PendingOrderKey(orderTicket, "PART"));
+   }
 }
 
 //+------------------------------------------------------------------+
@@ -1947,7 +1970,6 @@ bool PlaceOrder(const bool isBuy)
    uint now = GetTickCount();
    if(g_lastTradeMs != 0 && (now - g_lastTradeMs) < 800)
       return false;
-   g_lastTradeMs = now;
 
    string reason = "";
    if(!TerminalAllowsTrade(reason))
@@ -1984,9 +2006,14 @@ bool PlaceOrder(const bool isBuy)
    if(g_partialEnable)
    {
       // 部分止盈打开时：TP1 由 EA 自己盯着，服务器上的止盈先挂到 TP2。
-      if(!CheckStops(isBuy, sl, tp1, reason))
+      if(!CheckStops(isBuy, sl, 0.0, reason))
       {
          SetStatus(reason);
+         return false;
+      }
+      if((isBuy && tp1 <= ask) || (!isBuy && tp1 >= bid))
+      {
+         SetStatus(isBuy ? "做多时 TP1 必须高于现价" : "做空时 TP1 必须低于现价");
          return false;
       }
       if(isBuy && tp2 > 0.0 && tp2 <= tp1)
@@ -2028,6 +2055,7 @@ bool PlaceOrder(const bool isBuy)
       return false;
    }
 
+   g_lastTradeMs = GetTickCount();
    if(!SendMarket(isBuy, lots, sl, brokerTP, InpComment))
       return false;
 
@@ -2064,6 +2092,8 @@ void AdoptExistingPositions()
          continue;
       if(PositionGetString(POSITION_SYMBOL) != _Symbol)
          continue;
+      if(IsManagedTicket(ticket))
+         continue;
 
       ENUM_POSITION_TYPE ptype = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
       bool isBuy = (ptype == POSITION_TYPE_BUY);
@@ -2073,10 +2103,16 @@ void AdoptExistingPositions()
       double brokerTP = g_partialEnable ? tp2 : tp1;
       string stopReason = "";
 
-      if(!CheckStops(isBuy, sl, g_partialEnable ? tp1 : brokerTP, stopReason))
+      if(!CheckStops(isBuy, sl, g_partialEnable ? 0.0 : brokerTP, stopReason))
       {
          failed++;
          SetStatus(stopReason);
+         continue;
+      }
+      if(g_partialEnable && ((isBuy && tp1 <= BidPrice()) || (!isBuy && tp1 >= AskPrice())))
+      {
+         failed++;
+         SetStatus(isBuy ? "做多时 TP1 必须高于现价" : "做空时 TP1 必须低于现价");
          continue;
       }
       if(g_partialEnable && tp2 > 0.0 && !CheckStops(isBuy, sl, tp2, stopReason))
@@ -2138,6 +2174,8 @@ void ApplyLinesToManagedPositions()
       string reason = "";
       if(!CheckStops(isBuy, sl, brokerTP, reason))
          continue;
+      if(g_partialEnable && ((isBuy && g_tp1Price <= BidPrice()) || (!isBuy && g_tp1Price >= AskPrice())))
+         continue;
 
       if(ModifySLTP(ticket, sl, brokerTP) && GlobalVariableCheck(TicketKey(ticket, "TP1")))
       {
@@ -2187,6 +2225,40 @@ void ResetLines()
    UpdatePanel();
 }
 
+// 按当前 SL 和 TP1，只把入场黄线放到刚好 2R 的位置，不自动挂单。
+// 做多：入场 = (TP1 + 2 * SL) / 3
+// 做空：入场 = (2 * SL + TP1) / 3
+void PlacePendingAt2R()
+{
+   SyncLinesFromChart();
+   double bid = BidPrice();
+   double ask = AskPrice();
+   double sl = NormalizePrice(g_slPrice);
+   double tp1 = NormalizePrice(g_tp1Price);
+   bool isBuy = (sl < bid && tp1 > sl);
+   bool isSell = (sl > ask && tp1 < sl);
+
+   if(!isBuy && !isSell)
+   {
+      SetStatus("请先把 SL 和 TP1 放到同一方向，再把入场线放到 2R");
+      return;
+   }
+
+   double entry = isBuy ? (tp1 + 2.0 * sl) / 3.0 : (2.0 * sl + tp1) / 3.0;
+   entry = NormalizePrice(entry);
+   if((isBuy && (entry <= sl || entry >= tp1)) || (isSell && (entry >= sl || entry <= tp1)))
+   {
+      SetStatus("算不出有效的 2R 入场价，请检查 SL 和 TP1");
+      return;
+   }
+
+   g_entryPrice = entry;
+   ApplyLinePrices();
+   SaveState();
+   SetStatus("入场线已放到 2R：" + DoubleToString(entry, _Digits));
+   UpdatePanel();
+}
+
 // 根据被点击的按钮名字，执行对应动作。
 void HandleClick(const string name)
 {
@@ -2208,6 +2280,8 @@ void HandleClick(const string name)
       PlaceOrder(false);
    else if(name == Obj("PENDING"))
       PlacePending();
+   else if(name == Obj("R2"))
+      PlacePendingAt2R();
    else if(name == Obj("EXPIRY"))
    {
       g_pendingExpiry++;
@@ -2246,6 +2320,7 @@ int OnInit()
    // 换品种或换周期时，MT5 不会清空这些变量。
    // 上次关闭流程留下的 g_removing 如果不复位，关闭按钮会一直点了没反应。
    g_removing = false;
+   g_objectsReady = false;
    g_dragging = 0;
    g_leftWasDown = false;
    g_symbol = _Symbol;   // 先记住当前品种，后面保存/读取线的位置都按这个品种分开
@@ -2254,6 +2329,7 @@ int OnInit()
    g_mouseScroll = (bool)ChartGetInteger(0, CHART_MOUSE_SCROLL);
    ChartSetInteger(0, CHART_EVENT_MOUSE_MOVE, true);  // 打开鼠标移动事件，拖线时手数能跟着变
    ChartSetInteger(0, CHART_EVENT_MOUSE_WHEEL, true); // 打开滚轮事件，面板上滚轮改设置
+   ChartSetInteger(0, CHART_EVENT_OBJECT_DELETE, true);
    RememberChartScale();
    ChartSetInteger(0, CHART_FOREGROUND, false);       // 让线和面板显示在 K 线前面
 
@@ -2265,6 +2341,7 @@ int OnInit()
    EventSetMillisecondTimer(200);                     // 即使暂时没有新报价，也每 0.2 秒刷新一次
    UpdatePanel();
    SetStatus("就绪：" + _Symbol + "  只拖右侧色块来移动线");
+   g_objectsReady = true;
    return INIT_SUCCEEDED;
 }
 
@@ -2273,7 +2350,7 @@ void OnDeinit(const int reason)
 {
    g_removing = true;
    EventKillTimer();
-   ChartSetInteger(0, CHART_MOUSE_SCROLL, true);
+   ChartSetInteger(0, CHART_MOUSE_SCROLL, g_mouseScroll);
    SaveState();
 
    // 换周期、改参数、重新编译时，马上还会重新加载，这时先留着画面。
@@ -2302,7 +2379,8 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
    // 在 Ctrl+B 对象列表里删除任意一块面板或线，就把整个 EA 卸掉。
    if(id == CHARTEVENT_OBJECT_DELETE && StringFind(sparam, PREFIX) == 0)
    {
-      RemoveUiAndExpert();
+      if(g_objectsReady && !g_removing)
+         RemoveUiAndExpert();
       return;
    }
 
@@ -2321,7 +2399,7 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
             AlignTargetsToSL();
             ApplyLinePrices();
          }
-         if(sparam != Obj("ENTRY"))
+         if(sparam != Obj("ENTRY") && g_dragging == 0)
             ApplyLinesToManagedPositions();
          SaveState();
          UpdatePanel();
