@@ -15,7 +15,7 @@
 //+------------------------------------------------------------------+
 
 // EA 属性、面板标题和启动日志共用同一个版本号。
-#define RM_VERSION "1.32"
+#define RM_VERSION "1.34"
 
 #property copyright   "Risk Manager, MIT License"
 #property link        ""
@@ -73,7 +73,9 @@ ulong  g_entryTicket     = 0;      // 只有一笔持仓时才有唯一的入场
 bool   g_restoreLevelDrag = false; // 只恢复由本 EA 关闭的 MT5 原生交易线拖动
 bool   g_partialEnable   = true;   // 当前是否启用部分止盈
 double g_tp1ClosePercent = 50.0;   // 当前 TP1 平仓比例
-bool   g_moveBE          = true;   // 当前是否在 TP1 后推保本
+bool   g_moveBE          = true;   // 新单默认值，已绑定的单子读取自己的 BE 记录
+string g_displayedBEKey  = "";     // 面板上次显示的保本目标，防止点击时误改另一单
+bool   g_displayedBE     = false;
 string g_status          = "就绪：拖动 SL 线，然后点击 Buy 或 Sell";
 uint   g_lastTradeMs     = 0;      // 上次点击下单的时间，用来防止连点重复开仓
 bool   g_panelReady      = false;  // 面板是否已经创建完成
@@ -106,7 +108,8 @@ struct PendingView
 PendingView g_pending;
 ulong g_draftBesides = 0;  // 选择另建一单时，暂时不把这张挂单映射到图表
 int g_dragStartY = 0;
-bool g_pendingMoved = false;
+int g_grabOffsetY = 0;
+bool g_dragMoved = false;
 
 //+------------------------------------------------------------------+
 //| 小工具函数                                                        |
@@ -499,9 +502,8 @@ void AlignTargetsToSL()
 // MT5 原生线可能和插件色块重叠。持仓时持续保护，挂单时仅保护色块。
 void RestoreLevelDrag()
 {
-   if(g_restoreLevelDrag)
-      ChartSetInteger(0, CHART_DRAG_TRADE_LEVELS, true);
-   g_restoreLevelDrag = false;
+   if(g_restoreLevelDrag && ChartSetInteger(0, CHART_DRAG_TRADE_LEVELS, true))
+      g_restoreLevelDrag = false;
 }
 
 void GuardLevelDrag()
@@ -789,8 +791,10 @@ void UpdateDragHandle(const int id, const double price, const color clr, const s
    ObjectSetString(0, obj, OBJPROP_TEXT, text);
    ObjectSetInteger(0, obj, OBJPROP_STATE, false);
    ObjectSetInteger(0, obj, OBJPROP_SELECTABLE, false);
+   ObjectSetInteger(0, obj, OBJPROP_SELECTED, false);
+   ObjectSetInteger(0, obj, OBJPROP_BACK, false);
    ObjectSetInteger(0, obj, OBJPROP_HIDDEN, false);
-   ObjectSetInteger(0, obj, OBJPROP_ZORDER, 15);
+   ObjectSetInteger(0, obj, OBJPROP_ZORDER, 100);
 }
 
 void UpdateDragHandles()
@@ -821,19 +825,23 @@ void UpdateDragHandles()
    else
       ShowPanelObject("ENTRYH", false);
    ShowPanelObject("ENTRY", !g_entryLocked || g_entryTicket != 0);
+   // 更新价格或图表缩放后，色块也可能移到静止的鼠标下面。
+   if(!g_leftWasDown && g_dragging == 0)
+      UpdateHandleGuard();
 }
 
-bool PointOnHandle(const int id, const int mouseX, const int mouseY, const double price)
+bool PointOnHandle(const int id, const int mouseX, const int mouseY, const double price, const int padding)
 {
    int y = PriceToY(price);
    if(y < 0)
       return false;
    int x = HandleX(id, y);
-   return (mouseX >= x && mouseX <= x + 54 && mouseY >= y - 9 && mouseY <= y + 9);
+   return (mouseX >= x - padding && mouseX < x + 54 + padding &&
+           mouseY >= y - 9 - padding && mouseY < y + 9 + padding);
 }
 
 // 只有点在右侧操作块上才开始拖。返回 1=SL，2=TP1，3=TP2，4=入场，0=没点中。
-int HitTestHandle(const int mouseX, const int mouseY)
+int HitTestHandle(const int mouseX, const int mouseY, const int padding = 0)
 {
    int best = 0;
    double prices[4];
@@ -848,13 +856,25 @@ int HitTestHandle(const int mouseX, const int mouseY)
       if(g_pending.ticket != 0 && ((i == 0 && g_pending.sl <= 0.0) || (i == 1 && g_pending.tp1 <= 0.0)
          || (i == 2 && (!g_pending.partial || g_pending.tp <= 0.0))))
          continue;
-      if(!PointOnHandle(i + 1, mouseX, mouseY, prices[i]))
+      if(!PointOnHandle(i + 1, mouseX, mouseY, prices[i], padding))
          continue;
+      if(padding > 0)
+         return i + 1; // 预保护区域可以重叠，实际按下仍严格按色块判定
       if(best != 0)
          return 0; // 两个色块重叠时不猜用户想改哪一条
       best = i + 1;
    }
    return best;
+}
+
+// ZORDER 只影响图表对象之间的优先级，不能阻止 MT5 自带交易线响应。
+// 提前接管色块边缘，松手后指针还在色块上时继续保护，离开才恢复。
+void UpdateHandleGuard()
+{
+   if(g_entryLocked || g_dragging != 0 || HitTestHandle(g_mouseX, g_mouseY, 8) != 0)
+      GuardLevelDrag();
+   else
+      RestoreLevelDrag();
 }
 
 string DragLineName(const int dragId)
@@ -873,10 +893,16 @@ void BeginDrag(const int dragId)
 {
    if(g_entryLocked && dragId == 4)
       return;
+   GuardLevelDrag();
+   // 同步读回，确认 MT5 已执行禁拖命令，避免原生线与插件同时提交。
+   if(ChartGetInteger(0, CHART_DRAG_TRADE_LEVELS) != 0)
+   {
+      SetStatus("未能锁定原生交易线，已取消拖动");
+      return;
+   }
    g_dragStartY = g_mouseY;
-   g_pendingMoved = false;
-   if(g_pending.ticket != 0)
-      GuardLevelDrag();
+   g_grabOffsetY = g_mouseY - PriceToY(ObjectGetDouble(0, DragLineName(dragId), OBJPROP_PRICE));
+   g_dragMoved = false;
    g_dragging = dragId;
    ChartSetInteger(0, CHART_MOUSE_SCROLL, false);
 }
@@ -887,13 +913,13 @@ void MoveDraggedLine(const int mouseY)
    if(g_dragging == 0)
       return;
 
-   if(g_pending.ticket != 0 && !g_pendingMoved && MathAbs(mouseY - g_dragStartY) < 3)
-      return; // 点击色块或手抖不改单
+   if(!g_dragMoved && MathAbs(mouseY - g_dragStartY) < 3)
+      return; // 只点击色块不移动任何价位，包括持仓的止损与止盈
    double price = 0.0;
-   if(!YToPrice(mouseY, price))
+   if(!YToPrice(mouseY - g_grabOffsetY, price))
       return;
 
-   g_pendingMoved = true;
+   g_dragMoved = true;
    price = NormalizePrice(price);
    ObjectSetDouble(0, DragLineName(g_dragging), OBJPROP_PRICE, price);
 
@@ -920,13 +946,11 @@ void EndDrag()
    int finished = g_dragging;
    g_dragging = 0;
    ChartSetInteger(0, CHART_MOUSE_SCROLL, g_mouseScroll);
+   if(!g_dragMoved)
+      return;
 
    if(g_pending.ticket != 0 && !g_entryLocked)
-   {
-      RestoreLevelDrag();
-      if(g_pendingMoved)
-         ApplyPendingDrag(finished);
-   }
+      ApplyPendingDrag(finished);
    else if(finished == 1 && !g_entryLocked)
    {
       AlignTargetsToSL();
@@ -1207,6 +1231,39 @@ void RefreshManagedLines()
       ShowManagedPrice("TP2", g_tp2Price, tp);
 }
 
+// 只允许修改图表明确绑定、仍有 TP1 部分平仓计划的那一单。
+// 空字符串表示只设置新单默认值，不对完成 TP1 的尾仓补推或撤回止损。
+string BoundBreakEvenKey()
+{
+   if(g_entryLocked)
+   {
+      ulong ticket = g_entryTicket;
+      if(ticket != 0 && IsManagedTicket(ticket) && TradeArmed(ticket) &&
+         GlobalVariableGet(TicketKey(ticket, "PART")) > 0.5 &&
+         GlobalVariableGet(TicketKey(ticket, "DONE")) < 0.5)
+         return TicketKey(ticket, "BE");
+   }
+   else if(g_pending.ticket != 0 && g_pending.partial && g_draftBesides == 0)
+      return PendingOrderKey(g_pending.ticket, "BE");
+   return "";
+}
+
+void UpdateBreakEvenButton()
+{
+   g_displayedBEKey = BoundBreakEvenKey();
+   bool bound = g_displayedBEKey != "";
+   bool missing = bound && !GlobalVariableCheck(g_displayedBEKey);
+   g_displayedBE = bound ? (!missing && GlobalVariableGet(g_displayedBEKey) > 0.5) : g_moveBE;
+   string text = bound ? "TP1后保本: " : "新单保本: ";
+   text += missing ? "未知" : (g_displayedBE ? "开" : "关");
+   string tip = "仅设置新单的 TP1 后保本，不改变已有止损";
+   if(bound)
+      tip = TicketText(g_entryLocked ? g_entryTicket : g_pending.ticket) + " 和新单的 TP1 后保本";
+   ObjectSetString(0, Obj("BE"), OBJPROP_TEXT, text);
+   ObjectSetString(0, Obj("BE"), OBJPROP_TOOLTIP, tip);
+   ObjectSetInteger(0, Obj("BE"), OBJPROP_BGCOLOR, g_displayedBE ? C'24,96,72' : C'40,48,64');
+}
+
 // 刷新面板上的全部数字。拖线、改风险、行情跳动时都会调用。
 void UpdatePanel()
 {
@@ -1303,8 +1360,7 @@ void UpdatePanel()
 
    ObjectSetString(0, Obj("PARTIAL"), OBJPROP_TEXT, g_partialEnable ? "部分止盈: 开" : "部分止盈: 关");
    ObjectSetInteger(0, Obj("PARTIAL"), OBJPROP_BGCOLOR, g_partialEnable ? C'24,96,72' : C'40,48,64');
-   ObjectSetString(0, Obj("BE"), OBJPROP_TEXT, g_moveBE ? "TP1后保本: 开" : "TP1后保本: 关");
-   ObjectSetInteger(0, Obj("BE"), OBJPROP_BGCOLOR, g_moveBE ? C'24,96,72' : C'40,48,64');
+   UpdateBreakEvenButton();
    SetLabel(Obj("V_PCT"), "TP1 平 " + DoubleToString(g_tp1ClosePercent, 0) + "%");
    SetLabel(Obj("STATUS"), g_status, g_statusAlert ? clrTomato : clrSilver);
 
@@ -1727,8 +1783,6 @@ void RefreshPendingLines()
    PendingView view;
    if(g_entryLocked || !ReadSinglePending(view))
    {
-      if(g_pending.ticket != 0 && !g_entryLocked)
-         RestoreLevelDrag();
       ZeroMemory(g_pending);
       if(g_entryLocked || (g_draftBesides != 0 && !OrderSelect(g_draftBesides)))
          g_draftBesides = 0;
@@ -2972,6 +3026,39 @@ void PlacePendingAt2R()
    UpdatePanel();
 }
 
+// 挂单成交时 CopyPendingToPosition 会复制最新 BE；持仓在 TP1 执行时读取。
+// 按钮只改本地计划，不发交易请求、不修改现有 SL/TP。
+void ToggleBreakEven()
+{
+   if(g_dragging != 0)
+      return;
+   RefreshEntryLock();
+   RefreshPendingLines();
+   string key = BoundBreakEvenKey();
+   if(key != g_displayedBEKey)
+   {
+      SetStatus("订单状态已变化，保本未修改，请核对后重试");
+      return;
+   }
+
+   bool enabled = !g_displayedBE;
+   string state = enabled ? "开" : "关";
+   if(key != "")
+   {
+      string tag = TicketText(g_entryLocked ? g_entryTicket : g_pending.ticket);
+      // 记录被成交转移、被删除或已由另一图表修改时，不重建旧记录。
+      if(!GlobalVariableSetOnCondition(key, enabled ? 1.0 : 0.0, g_displayedBE ? 1.0 : 0.0))
+      {
+         SetStatus(tag + " 保本未修改，请核对订单记录");
+         return;
+      }
+      SetStatus(tag + " TP1后保本: " + state + "（含新单）");
+   }
+   else
+      SetStatus("新单保本: " + state + "，已有订单不变");
+   g_moveBE = enabled;
+}
+
 // 根据被点击的按钮名字，执行对应动作。
 void HandleClick(const string name)
 {
@@ -2986,7 +3073,7 @@ void HandleClick(const string name)
    else if(name == Obj("PARTIAL"))
       g_partialEnable = !g_partialEnable;
    else if(name == Obj("BE"))
-      g_moveBE = !g_moveBE;
+      ToggleBreakEven();
    else if(name == Obj("BUY"))
       PlaceOrder(true);
    else if(name == Obj("SELL"))
@@ -3114,7 +3201,14 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
 
    // 点了某个按钮或对象。sparam 是对象名字。
    if(id == CHARTEVENT_OBJECT_CLICK)
+   {
+      if(sparam == Obj("SLH") || sparam == Obj("TP1H") || sparam == Obj("TP2H") || sparam == Obj("ENTRYH"))
+      {
+         ObjectSetInteger(0, sparam, OBJPROP_STATE, false);
+         return; // 色块只处理鼠标拖动，不走面板按钮的点击逻辑
+      }
       HandleClick(sparam);
+   }
 
    // 图表属性修改不能提交交易。持仓时只接受右侧色块的明确拖动。
    if(id == CHARTEVENT_OBJECT_DRAG || id == CHARTEVENT_OBJECT_CHANGE)
@@ -3151,16 +3245,6 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
       bool leftDown = ((buttons & 1) == 1);
       bool leftJustPressed = (leftDown && !g_leftWasDown);
 
-      // 原生挂单线与插件色块可能在同一像素。仅在色块上方拦截原生拖动；
-      // 在横线其他位置仍由 MT5 处理，然后按服务器回执刷新图表。
-      if(!leftDown && g_dragging == 0 && !g_entryLocked && g_pending.ticket != 0)
-      {
-         if(!onPanel && HitTestHandle(mouseX, mouseY) != 0)
-            GuardLevelDrag();
-         else if(g_restoreLevelDrag)
-            RestoreLevelDrag();
-      }
-
       if(leftJustPressed && g_dragging == 0 && !MouseOnPanel(mouseX, mouseY))
       {
          ulong displayed = g_pending.ticket;
@@ -3178,7 +3262,10 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
       }
 
       if(!leftDown)
+      {
          EndDrag();
+         UpdateHandleGuard();
+      }
 
       g_leftWasDown = leftDown;
    }
