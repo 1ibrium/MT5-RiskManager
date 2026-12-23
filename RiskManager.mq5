@@ -14,9 +14,12 @@
 //|  使用前请先看同目录 README.md。建议先在模拟盘练习。               |
 //+------------------------------------------------------------------+
 
+// EA 属性、面板标题和启动日志共用同一个版本号。
+#define RM_VERSION "1.32"
+
 #property copyright   "Risk Manager, MIT License"
 #property link        ""
-#property version     "1.20"
+#property version     RM_VERSION
 #property description "按账户净值百分比计算手数。拖动止损线后实时更新手数，点击 Buy / Sell 下单。"
 #property description "支持 TP1 部分平仓，剩余仓位可推到保本，再由 TP2 离场。"
 
@@ -28,7 +31,7 @@
 #define PANEL_X         12     // 面板左边距
 #define PANEL_Y         28     // 面板上边距
 #define PANEL_W         268    // 面板宽度
-#define PANEL_H         498    // 面板高度
+#define PANEL_H         526    // 面板高度
 #define ROW_H           22     // 面板里每一行文字的高度
 
 //+------------------------------------------------------------------+
@@ -42,12 +45,13 @@ input int    InpMaxSpreadPoints  = 0;          // 点差超过这个值就拒绝
 input double InpCommissionPerLot = 0.0;        // 每手来回佣金，会算进风险里；没有佣金就填 0
 input string InpComment          = "RM";       // 订单注释，会出现在 MT5 的交易列表里
 input int    InpPendingExpiry    = 0;          // 挂单有效时间：0一直有效 1=15分钟 2=1小时 3=4小时 4=当天
+input bool   InpCancelIfTpHit    = true;       // 挂单还没成交、止盈却先到时，是否自动撤单
 
 input group "风险"
 input double InpRiskPercent      = 1.0;        // 默认风险：净值的百分之几
-input double InpMinRiskPercent   = 0.1;        // 面板上能调到的最小风险
+input double InpMinRiskPercent   = 0.01;       // 面板上能调到的最小风险
 input double InpMaxRiskPercent   = 5.0;        // 面板上能调到的最大风险
-input double InpRiskStep         = 0.1;        // 每点一次 + / -，风险变化多少
+input double InpRiskStep         = 0.01;       // 每点一次 + / -，风险变化多少
 
 input group "部分止盈"
 input bool   InpPartialEnable    = true;       // 启动时是否默认打开部分止盈
@@ -63,7 +67,10 @@ double g_riskPercent     = 1.0;    // 当前风险百分比，可用面板 +/- �
 double g_slPrice         = 0.0;    // 止损线价格
 double g_tp1Price        = 0.0;    // 第一止盈线价格
 double g_tp2Price        = 0.0;    // 第二止盈线价格
-double g_entryPrice      = 0.0;    // 入场线价格。贴着现价时走市价，拖离现价后用来挂单
+double g_entryPrice      = 0.0;    // 空仓时规划挂单；单笔持仓时只显示实际开仓价
+bool   g_entryLocked     = false;  // 当前品种有持仓，包括尚未接管的手工单
+ulong  g_entryTicket     = 0;      // 只有一笔持仓时才有唯一的入场价
+bool   g_restoreLevelDrag = false; // 只恢复由本 EA 关闭的 MT5 原生交易线拖动
 bool   g_partialEnable   = true;   // 当前是否启用部分止盈
 double g_tp1ClosePercent = 50.0;   // 当前 TP1 平仓比例
 bool   g_moveBE          = true;   // 当前是否在 TP1 后推保本
@@ -71,17 +78,35 @@ string g_status          = "就绪：拖动 SL 线，然后点击 Buy 或 Sell";
 uint   g_lastTradeMs     = 0;      // 上次点击下单的时间，用来防止连点重复开仓
 bool   g_panelReady      = false;  // 面板是否已经创建完成
 bool   g_removing        = false;  // 正在关闭 EA，避免删除对象时重复进入
-int    g_dragging        = 0;      // 正在拖哪条线：0无 1=SL 2=TP1 3=TP2
+int    g_dragging        = 0;      // 正在拖哪条线：0无 1=SL 2=TP1 3=TP2 4=入场
 bool   g_mouseScroll     = true;   // 记住图表原来能不能用鼠标拖动翻页
 bool   g_leftWasDown     = false;  // 上一帧鼠标左键是否按下，用来判断“刚刚按下”
 string g_symbol          = "";     // 当前这轮 EA 绑定的品种。换品种时 _Symbol 可能已经变了，保存状态必须用这个
 int    g_pendingExpiry   = 0;      // 挂单有效时间档位：0一直 1=15分钟 2=1小时 3=4小时 4=当天
+bool   g_cancelIfTpHit   = true;   // 挂单止盈先到时是否自动撤单
 bool   g_panelCollapsed  = false;  // 面板是否收起
 int    g_mouseX          = 0;      // 最近一次鼠标位置，滚轮事件里要用
 int    g_mouseY          = 0;
 int    g_savedScale      = 2;      // 滚轮前的图表缩放，用来挡住图表跟着缩放
 bool   g_hoverPanel      = false;
 bool   g_objectsReady    = false;  // OnInit 画完对象后才允许“删对象就卸载”，避免启动清理时自己把自己卸掉
+bool   g_statusAlert     = false;  // 状态栏是否处于危险告警，告警时用红色
+string g_lastAlert       = "";     // 上次弹出的告警，避免同一句话反复弹窗
+
+// 拖动开始时固定这一份快照；松开时必须重新核对，不能跟着最新订单换单号。
+struct PendingView
+{
+   ulong ticket;
+   ENUM_ORDER_TYPE type;
+   double entry, sl, tp, tp1, volume;
+   bool partial;
+   ENUM_ORDER_TYPE_TIME timeType;
+   datetime expiry;
+};
+PendingView g_pending;
+ulong g_draftBesides = 0;  // 选择另建一单时，暂时不把这张挂单映射到图表
+int g_dragStartY = 0;
+bool g_pendingMoved = false;
 
 //+------------------------------------------------------------------+
 //| 小工具函数                                                        |
@@ -188,16 +213,33 @@ double NormalizeVolumeDown(double volume)
    return NormalizeDouble(volume, VolumeDigits());
 }
 
-// 把风险限制在 0.1% ~ 5% 之间，并按 0.1% 一档对齐。
+// 两边都必须是合法手数。返回 0 表示不能按比例拆分，应把整单止盈直接设在 TP1。
+// 例如最小手数和步长都是 0.01 时，0.03 手平 50% 可以平 0.01、留 0.02。
+double PartialCloseLots(const double volume, const double percent)
+{
+   double closeLots = NormalizeVolumeDown(volume * percent / 100.0);
+   double remaining = NormalizeDouble(volume - closeLots, VolumeDigits());
+   if(closeLots <= 0.0 || remaining <= 0.0 || NormalizeVolumeDown(remaining) != remaining)
+      return 0.0;
+   return closeLots;
+}
+
+// 只决定这一单的止盈方式，不改变面板开关或其他订单。
+bool UsePartialTP(const double volume)
+{
+   return g_partialEnable && PartialCloseLots(volume, g_tp1ClosePercent) > 0.0;
+}
+
+// 把风险限制在设定下限到 5% 之间，并按 0.01% 一档对齐。
 double ClampRisk(const double value)
 {
-   double v = MathRound(value * 10.0) / 10.0;
-   double minRisk = MathMax(InpMinRiskPercent, 0.1);
+   double v = MathRound(value * 100.0) / 100.0;
+   double minRisk = MathMax(InpMinRiskPercent, 0.01);
    if(v < minRisk)
       v = minRisk;
    if(v > InpMaxRiskPercent)
       v = InpMaxRiskPercent;
-   return NormalizeDouble(v, 1);
+   return NormalizeDouble(v, 2);
 }
 
 // TP1 平仓比例限制在 10% ~ 90%。
@@ -224,6 +266,7 @@ void SaveState()
    GlobalVariableSet(ChartKey("PCT"), g_tp1ClosePercent);
    GlobalVariableSet(ChartKey("BE"), g_moveBE ? 1.0 : 0.0);
    GlobalVariableSet(ChartKey("EXPIRY"), g_pendingExpiry);
+   GlobalVariableSet(ChartKey("CANCELTP"), g_cancelIfTpHit ? 1.0 : 0.0);
    GlobalVariableSet(ChartKey("FOLD"), g_panelCollapsed ? 1.0 : 0.0);
 }
 
@@ -237,6 +280,7 @@ void LoadState()
    g_pendingExpiry   = InpPendingExpiry;
    if(g_pendingExpiry < 0 || g_pendingExpiry > 4)
       g_pendingExpiry = 0;
+   g_cancelIfTpHit   = InpCancelIfTpHit;
 
    if(GlobalVariableCheck(ChartKey("RISK")))
       g_riskPercent = ClampRisk(GlobalVariableGet(ChartKey("RISK")));
@@ -260,6 +304,8 @@ void LoadState()
       if(g_pendingExpiry < 0 || g_pendingExpiry > 4)
          g_pendingExpiry = 0;
    }
+   if(GlobalVariableCheck(ChartKey("CANCELTP")))
+      g_cancelIfTpHit = (GlobalVariableGet(ChartKey("CANCELTP")) > 0.5);
    if(GlobalVariableCheck(ChartKey("FOLD")))
       g_panelCollapsed = (GlobalVariableGet(ChartKey("FOLD")) > 0.5);
 }
@@ -450,18 +496,75 @@ void AlignTargetsToSL()
    }
 }
 
-// 从图表上读回线的价格。这里只读取，不写回。
-// 如果刷新时把价格写回图表，正在拖的线会被 EA 拽回去，看起来就像拖不动。
+// MT5 原生线可能和插件色块重叠。持仓时持续保护，挂单时仅保护色块。
+void RestoreLevelDrag()
+{
+   if(g_restoreLevelDrag)
+      ChartSetInteger(0, CHART_DRAG_TRADE_LEVELS, true);
+   g_restoreLevelDrag = false;
+}
+
+void GuardLevelDrag()
+{
+   if(!g_restoreLevelDrag && ChartGetInteger(0, CHART_DRAG_TRADE_LEVELS))
+      g_restoreLevelDrag = ChartSetInteger(0, CHART_DRAG_TRADE_LEVELS, false);
+}
+
+void RefreshEntryLock()
+{
+   int count = 0;
+   ulong ticket = 0;
+   double entry = 0.0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong pos = PositionGetTicket(i);
+      if(pos == 0 || PositionGetString(POSITION_SYMBOL) != _Symbol)
+         continue;
+      count++;
+      ticket = pos;
+      entry = PositionGetDouble(POSITION_PRICE_OPEN);
+   }
+   bool locked = count > 0;
+   if(count != 1 || entry <= 0.0)
+      ticket = 0;
+
+   // 按下和松开之间发生了成交、平仓或换单，不能把旧拖动提交给新持仓。
+   if(locked != g_entryLocked || ticket != g_entryTicket)
+   {
+      if(g_dragging != 0)
+      {
+         g_dragging = 0;
+         ChartSetInteger(0, CHART_MOUSE_SCROLL, g_mouseScroll);
+      }
+      if(locked)
+         GuardLevelDrag();
+      else
+         RestoreLevelDrag();
+      g_entryLocked = locked;
+      g_entryTicket = ticket;
+   }
+   if(ticket != 0)
+   {
+      g_entryPrice = entry;
+      if(ObjectGetDouble(0, Obj("ENTRY"), OBJPROP_PRICE) != entry)
+         ObjectSetDouble(0, Obj("ENTRY"), OBJPROP_PRICE, entry);
+   }
+}
+
+// 读回拖动中的价格。锁定时黄线只能从持仓读取，不能反向写入交易设置。
 void SyncLinesFromChart()
 {
+   RefreshEntryLock();
    if(ObjectFind(0, Obj("SL")) >= 0)
       g_slPrice = NormalizePrice(ObjectGetDouble(0, Obj("SL"), OBJPROP_PRICE));
    if(ObjectFind(0, Obj("TP1")) >= 0)
       g_tp1Price = NormalizePrice(ObjectGetDouble(0, Obj("TP1"), OBJPROP_PRICE));
    if(ObjectFind(0, Obj("TP2")) >= 0)
       g_tp2Price = NormalizePrice(ObjectGetDouble(0, Obj("TP2"), OBJPROP_PRICE));
-   if(ObjectFind(0, Obj("ENTRY")) >= 0)
+   if(!g_entryLocked && ObjectFind(0, Obj("ENTRY")) >= 0)
       g_entryPrice = NormalizePrice(ObjectGetDouble(0, Obj("ENTRY"), OBJPROP_PRICE));
+   if(g_dragging == 0)
+      RefreshPendingLines();
 }
 
 // 把价格换成图表上的 Y 像素，用来判断鼠标有没有靠近某条线。
@@ -544,7 +647,7 @@ void ApplyPanelMode()
    {
       "L_EQ","V_EQ","L_MONEY","V_MONEY","L_SL","V_SL","L_DIST","V_DIST",
       "L_BUYLOT","V_BUYLOT","L_SELLLOT","V_SELLLOT","L_RR","V_RR","L_PENDRR","V_PENDRR",
-      "L_SPREAD","V_SPREAD","RISK_DN","RISK_UP","R2","EXPIRY",
+      "L_SPREAD","V_SPREAD","RISK_DN","RISK_UP","R2","EXPIRY","CANCELTP",
       "PARTIAL","BE","PCT_DN","V_PCT","PCT_UP","RESET","CLOSE","ADOPT"
    };
 
@@ -588,7 +691,7 @@ void ApplyPanelMode()
       ObjectSetInteger(0, Obj("BUY"), OBJPROP_YSIZE, 32);
       ObjectSetInteger(0, Obj("SELL"), OBJPROP_YSIZE, 32);
       ObjectSetInteger(0, Obj("PENDING"), OBJPROP_YSIZE, 26);
-      MovePanelObject("STATUS", PANEL_X + 12, PANEL_Y + 468);
+      MovePanelObject("STATUS", PANEL_X + 12, PANEL_Y + 496);
    }
 }
 
@@ -617,7 +720,7 @@ void HandlePanelWheel(const int delta)
 
    if(MouseOnRiskZone(g_mouseX, g_mouseY))
    {
-      g_riskPercent = ClampRisk(g_riskPercent + steps * 0.1);
+      g_riskPercent = ClampRisk(g_riskPercent + steps * 0.01);
       SaveState();
       UpdatePanel();
       RestoreChartScale();
@@ -637,27 +740,44 @@ void HandlePanelWheel(const int delta)
    }
 }
 
-int HandleX()
+// 保留原入场色块的区域。保本后 SL 与黄线重合，把可拖色块向左挪一格，
+// 避免按在原来的入场位置时误拖止损或止盈。
+int HandleX(const int id, const int y)
 {
    int width = (int)ChartGetInteger(0, CHART_WIDTH_IN_PIXELS);
    int x = width - 70;
+   if(id != 4)
+   {
+      // 即使刚平仓时 SL 仍在开仓价，也要能分别拖动两条线。
+      if((!g_entryLocked || g_entryTicket != 0) && MathAbs(y - PriceToY(g_entryPrice)) <= 18)
+         x -= 60;
+      if(id >= 2 && MathAbs(y - PriceToY(g_slPrice)) <= 18)
+         x = MathMin(x, width - 190);
+      if(id == 3 && MathAbs(y - PriceToY(g_tp1Price)) <= 18)
+         x = MathMin(x, width - 250);
+   }
    if(x < PANEL_X + PANEL_W + 8)
       x = PANEL_X + PANEL_W + 8;
    return x;
 }
 
-void UpdateDragHandle(const string name, const double price, const color clr, const string text)
+void UpdateDragHandle(const int id, const double price, const color clr, const string text)
 {
-   string obj = Obj(name);
+   string obj = DragLineName(id) + "H";
    int y = PriceToY(price);
    if(y < 0)
+   {
+      if(ObjectFind(0, obj) >= 0)
+         ObjectSetInteger(0, obj, OBJPROP_TIMEFRAMES, OBJ_NO_PERIODS);
       return;
+   }
 
    if(ObjectFind(0, obj) < 0)
       ObjectCreate(0, obj, OBJ_BUTTON, 0, 0, 0);
 
    ObjectSetInteger(0, obj, OBJPROP_CORNER, CORNER_LEFT_UPPER);
-   ObjectSetInteger(0, obj, OBJPROP_XDISTANCE, HandleX());
+   ObjectSetInteger(0, obj, OBJPROP_TIMEFRAMES, OBJ_ALL_PERIODS);
+   ObjectSetInteger(0, obj, OBJPROP_XDISTANCE, HandleX(id, y));
    ObjectSetInteger(0, obj, OBJPROP_YDISTANCE, y - 9);
    ObjectSetInteger(0, obj, OBJPROP_XSIZE, 54);
    ObjectSetInteger(0, obj, OBJPROP_YSIZE, 18);
@@ -675,18 +795,40 @@ void UpdateDragHandle(const string name, const double price, const color clr, co
 
 void UpdateDragHandles()
 {
-   UpdateDragHandle("SLH", g_slPrice, clrTomato, "SL");
-   UpdateDragHandle("TP1H", g_tp1Price, clrLimeGreen, "TP1");
-   UpdateDragHandle("TP2H", g_tp2Price, clrDodgerBlue, "TP2");
-   UpdateDragHandle("ENTRYH", g_entryPrice, clrGold, "入场");
+   // 原生界面移除保护价时不能留下旧线，让人误以为服务器仍有止损/止盈。
+   bool showSL = g_pending.ticket == 0 || g_pending.sl > 0.0;
+   bool showTP1 = g_pending.ticket == 0 || g_pending.tp1 > 0.0;
+   bool showTP2 = g_pending.ticket == 0 || (g_pending.partial && g_pending.tp > 0.0);
+   if(showSL)
+      UpdateDragHandle(1, g_slPrice, clrTomato, "SL");
+   else
+      ShowPanelObject("SLH", false);
+   if(showTP1)
+      UpdateDragHandle(2, g_tp1Price, clrLimeGreen, "TP1");
+   else
+      ShowPanelObject("TP1H", false);
+   ShowPanelObject("SL", showSL);
+   ShowPanelObject("TP1", showTP1);
+   ShowPanelObject("TP1LBL", showTP1);
+   if(showTP2)
+      UpdateDragHandle(3, g_tp2Price, clrDodgerBlue, "TP2");
+   else
+      ShowPanelObject("TP2H", false);
+   ShowPanelObject("TP2", showTP2);
+   ShowPanelObject("TP2LBL", showTP2);
+   if(!g_entryLocked)
+      UpdateDragHandle(4, g_entryPrice, clrGold, "入场");
+   else
+      ShowPanelObject("ENTRYH", false);
+   ShowPanelObject("ENTRY", !g_entryLocked || g_entryTicket != 0);
 }
 
-bool PointOnHandle(const int mouseX, const int mouseY, const double price)
+bool PointOnHandle(const int id, const int mouseX, const int mouseY, const double price)
 {
    int y = PriceToY(price);
    if(y < 0)
       return false;
-   int x = HandleX();
+   int x = HandleX(id, y);
    return (mouseX >= x && mouseX <= x + 54 && mouseY >= y - 9 && mouseY <= y + 9);
 }
 
@@ -694,73 +836,23 @@ bool PointOnHandle(const int mouseX, const int mouseY, const double price)
 int HitTestHandle(const int mouseX, const int mouseY)
 {
    int best = 0;
-   int bestDist = 100000;
    double prices[4];
    prices[0] = g_slPrice;
    prices[1] = g_tp1Price;
    prices[2] = g_tp2Price;
    prices[3] = g_entryPrice;
 
-   for(int i = 0; i < 4; i++)
+   int handles = g_entryLocked ? 3 : 4;
+   for(int i = 0; i < handles; i++)
    {
-      if(!PointOnHandle(mouseX, mouseY, prices[i]))
+      if(g_pending.ticket != 0 && ((i == 0 && g_pending.sl <= 0.0) || (i == 1 && g_pending.tp1 <= 0.0)
+         || (i == 2 && (!g_pending.partial || g_pending.tp <= 0.0))))
          continue;
-      int y = PriceToY(prices[i]);
-      int d = MathAbs(mouseY - y);
-      if(d < bestDist)
-      {
-         bestDist = d;
-         best = i + 1;
-      }
-   }
-   return best;
-}
-
-// 鼠标靠近哪条线。返回 1=SL，2=TP1，3=TP2，0=都没靠近。
-int HitTestLine(const int mouseY)
-{
-   int best = 0;
-   int bestDist = 12;   // 上下 12 像素内都算抓住了这条线
-   int ySL  = PriceToY(g_slPrice);
-   int yTP1 = PriceToY(g_tp1Price);
-   int yTP2 = PriceToY(g_tp2Price);
-   int yEntry = PriceToY(g_entryPrice);
-
-   if(ySL >= 0)
-   {
-      int d = MathAbs(mouseY - ySL);
-      if(d <= bestDist)
-      {
-         bestDist = d;
-         best = 1;
-      }
-   }
-   if(yTP1 >= 0)
-   {
-      int d = MathAbs(mouseY - yTP1);
-      if(d <= bestDist)
-      {
-         bestDist = d;
-         best = 2;
-      }
-   }
-   if(yTP2 >= 0)
-   {
-      int d = MathAbs(mouseY - yTP2);
-      if(d <= bestDist)
-      {
-         bestDist = d;
-         best = 3;
-      }
-   }
-   if(yEntry >= 0)
-   {
-      int d = MathAbs(mouseY - yEntry);
-      if(d <= bestDist)
-      {
-         bestDist = d;
-         best = 4;
-      }
+      if(!PointOnHandle(i + 1, mouseX, mouseY, prices[i]))
+         continue;
+      if(best != 0)
+         return 0; // 两个色块重叠时不猜用户想改哪一条
+      best = i + 1;
    }
    return best;
 }
@@ -779,6 +871,12 @@ string DragLineName(const int dragId)
 // 开始拖线：暂时关掉“拖图表翻页”，否则鼠标一动图表就跟着跑。
 void BeginDrag(const int dragId)
 {
+   if(g_entryLocked && dragId == 4)
+      return;
+   g_dragStartY = g_mouseY;
+   g_pendingMoved = false;
+   if(g_pending.ticket != 0)
+      GuardLevelDrag();
    g_dragging = dragId;
    ChartSetInteger(0, CHART_MOUSE_SCROLL, false);
 }
@@ -789,13 +887,15 @@ void MoveDraggedLine(const int mouseY)
    if(g_dragging == 0)
       return;
 
+   if(g_pending.ticket != 0 && !g_pendingMoved && MathAbs(mouseY - g_dragStartY) < 3)
+      return; // 点击色块或手抖不改单
    double price = 0.0;
    if(!YToPrice(mouseY, price))
       return;
 
+   g_pendingMoved = true;
    price = NormalizePrice(price);
    ObjectSetDouble(0, DragLineName(g_dragging), OBJPROP_PRICE, price);
-   UpdateDragHandles();
 
    if(g_dragging == 1)
       g_slPrice = price;
@@ -814,20 +914,28 @@ void EndDrag()
    if(g_dragging == 0)
       return;
 
+   SyncLinesFromChart();
+   if(g_dragging == 0)
+      return; // 持仓已变化，RefreshEntryLock 已取消这次拖动
    int finished = g_dragging;
    g_dragging = 0;
    ChartSetInteger(0, CHART_MOUSE_SCROLL, g_mouseScroll);
 
-   SyncLinesFromChart();
-   if(finished == 1)
+   if(g_pending.ticket != 0 && !g_entryLocked)
+   {
+      RestoreLevelDrag();
+      if(g_pendingMoved)
+         ApplyPendingDrag(finished);
+   }
+   else if(finished == 1 && !g_entryLocked)
    {
       AlignTargetsToSL();
       ApplyLinePrices();
    }
-   if(finished != 4)
-      ApplyLinesToManagedPositions();
-   SaveState();
+   else if(finished != 4 && g_entryTicket != 0)
+      ApplyLinesToManagedPositions(DragLineName(finished));
    UpdatePanel();
+   SaveState();
 }
 
 //+------------------------------------------------------------------+
@@ -914,7 +1022,7 @@ void CreatePanel()
 {
    RectLabel(Obj("BG"), PANEL_X, PANEL_Y, PANEL_W, PANEL_H, C'18,22,30', C'70,82,104');
    ObjectSetString(0, Obj("BG"), OBJPROP_TEXT, "Risk Manager 面板");
-   TextLabel(Obj("TITLE"), PANEL_X + 12, PANEL_Y + 8, "RISK MANAGER", clrWhite, 12);
+   TextLabel(Obj("TITLE"), PANEL_X + 12, PANEL_Y + 7, "RISK MANAGER v" + RM_VERSION, clrWhite, 9);
    Button(Obj("FOLD"), PANEL_X + 158, PANEL_Y + 6, 46, 18, "收起", C'40,48,64', clrWhite);
    Button(Obj("EXIT"), PANEL_X + 210, PANEL_Y + 6, 46, 18, "关闭", C'70,54,28', clrWhite);
 
@@ -957,17 +1065,18 @@ void CreatePanel()
    Button(Obj("PENDING"), PANEL_X + 12, PANEL_Y + 294, 244, 26, "挂单", C'36,64,96', clrWhite);
    Button(Obj("R2"), PANEL_X + 12, PANEL_Y + 324, 244, 24, "入场放到 2R", C'54,72,48', clrWhite);
    Button(Obj("EXPIRY"), PANEL_X + 12, PANEL_Y + 352, 244, 24, "有效时间: 一直有效", C'40,48,64', clrWhite);
+   Button(Obj("CANCELTP"), PANEL_X + 12, PANEL_Y + 380, 244, 24, "止盈先到撤单: 开", C'24,96,72', clrWhite);
 
-   Button(Obj("PARTIAL"), PANEL_X + 12, PANEL_Y + 382, 118, 24, "部分止盈: 开", C'40,48,64', clrWhite);
-   Button(Obj("BE"), PANEL_X + 138, PANEL_Y + 382, 118, 24, "TP1后保本: 开", C'40,48,64', clrWhite);
-   Button(Obj("PCT_DN"), PANEL_X + 12, PANEL_Y + 412, 24, 22, "-", C'40,48,64', clrWhite);
-   TextLabel(Obj("V_PCT"), PANEL_X + 44, PANEL_Y + 414, "TP1 平 50%", clrWhite, 9);
-   Button(Obj("PCT_UP"), PANEL_X + 138, PANEL_Y + 412, 24, 22, "+", C'40,48,64', clrWhite);
-   Button(Obj("RESET"), PANEL_X + 170, PANEL_Y + 412, 86, 22, "重置线", C'40,48,64', clrWhite);
-   Button(Obj("CLOSE"), PANEL_X + 12, PANEL_Y + 440, 118, 22, "平掉持仓", C'70,54,28', clrWhite);
-   Button(Obj("ADOPT"), PANEL_X + 138, PANEL_Y + 440, 118, 22, "接管持仓", C'36,64,96', clrWhite);
+   Button(Obj("PARTIAL"), PANEL_X + 12, PANEL_Y + 410, 118, 24, "部分止盈: 开", C'40,48,64', clrWhite);
+   Button(Obj("BE"), PANEL_X + 138, PANEL_Y + 410, 118, 24, "TP1后保本: 开", C'40,48,64', clrWhite);
+   Button(Obj("PCT_DN"), PANEL_X + 12, PANEL_Y + 440, 24, 22, "-", C'40,48,64', clrWhite);
+   TextLabel(Obj("V_PCT"), PANEL_X + 44, PANEL_Y + 442, "TP1 平 50%", clrWhite, 9);
+   Button(Obj("PCT_UP"), PANEL_X + 138, PANEL_Y + 440, 24, 22, "+", C'40,48,64', clrWhite);
+   Button(Obj("RESET"), PANEL_X + 170, PANEL_Y + 440, 86, 22, "重置线", C'40,48,64', clrWhite);
+   Button(Obj("CLOSE"), PANEL_X + 12, PANEL_Y + 468, 118, 22, "平掉持仓", C'70,54,28', clrWhite);
+   Button(Obj("ADOPT"), PANEL_X + 138, PANEL_Y + 468, 118, 22, "接管持仓", C'36,64,96', clrWhite);
 
-   TextLabel(Obj("STATUS"), PANEL_X + 12, PANEL_Y + 468, g_status, clrSilver, 8);
+   TextLabel(Obj("STATUS"), PANEL_X + 12, PANEL_Y + 496, g_status, clrSilver, 8);
    g_panelReady = true;
    ApplyPanelMode();
 }
@@ -1073,6 +1182,31 @@ void UpdatePriceLabel(const string name, const double price, const string text, 
    ObjectSetInteger(0, obj, OBJPROP_ZORDER, 8);
 }
 
+void ShowManagedPrice(const string line, double &price, const double actual)
+{
+   if((actual <= 0.0 && g_pending.ticket == 0) || actual == price)
+      return;
+   price = actual;
+   ObjectSetDouble(0, Obj(line), OBJPROP_PRICE, actual);
+}
+
+// 挂单成交、推保本、拖线被拒绝或切换周期后，显示这笔单真正使用的价格。
+// 拖动中不覆盖用户正在调整的线，未接管或待修复的持仓仍可手动摆线。
+void RefreshManagedLines()
+{
+   ulong ticket = g_entryTicket;
+   if(g_dragging != 0 || ticket == 0 || !IsManagedTicket(ticket) || !TradeArmed(ticket))
+      return;
+   bool partial = GlobalVariableGet(TicketKey(ticket, "PART")) > 0.5;
+   double sl = PositionGetDouble(POSITION_SL);
+   double tp = PositionGetDouble(POSITION_TP);
+   double tp1 = partial ? GlobalVariableGet(TicketKey(ticket, "TP1")) : tp;
+   ShowManagedPrice("SL", g_slPrice, sl);
+   ShowManagedPrice("TP1", g_tp1Price, tp1);
+   if(partial)
+      ShowManagedPrice("TP2", g_tp2Price, tp);
+}
+
 // 刷新面板上的全部数字。拖线、改风险、行情跳动时都会调用。
 void UpdatePanel()
 {
@@ -1080,6 +1214,7 @@ void UpdatePanel()
       return;
 
    SyncLinesFromChart();
+   RefreshManagedLines();
 
    double bid = BidPrice();
    double ask = AskPrice();
@@ -1106,9 +1241,9 @@ void UpdatePanel()
    double rrSell2 = RewardRisk(false, bid, g_slPrice, g_tp2Price);
 
    SetLabel(Obj("V_EQ"), DoubleToString(equity, 2) + " " + currency);
-   SetLabel(Obj("V_RISK"), DoubleToString(g_riskPercent, 1) + " %");
+   SetLabel(Obj("V_RISK"), DoubleToString(g_riskPercent, 2) + " %");
    SetLabel(Obj("V_MONEY"), DoubleToString(riskMoney, 2) + " " + currency);
-   SetLabel(Obj("V_SL"), DoubleToString(g_slPrice, _Digits));
+   SetLabel(Obj("V_SL"), g_slPrice > 0.0 ? DoubleToString(g_slPrice, _Digits) : "未设止损");
    SetLabel(Obj("V_DIST"), DoubleToString(distPoints, 0) + " 点");
    SetLabel(Obj("V_BUYLOT"), (buyLots > 0.0 ? DoubleToString(buyLots, VolumeDigits()) : "--"), (slBelow ? clrLimeGreen : clrGray));
    SetLabel(Obj("V_SELLLOT"), (sellLots > 0.0 ? DoubleToString(sellLots, VolumeDigits()) : "--"), (slAbove ? clrTomato : clrGray));
@@ -1130,21 +1265,23 @@ void UpdatePanel()
    }
    SetLabel(Obj("V_RR"), rrText);
 
-   bool pendingBuySide = (g_slPrice > 0.0 && g_entryPrice > 0.0 && g_slPrice < g_entryPrice);
-   bool pendingSellSide = (g_slPrice > 0.0 && g_entryPrice > 0.0 && g_slPrice > g_entryPrice);
+   bool pendingBuySide = (!g_entryLocked && g_slPrice > 0.0 && g_entryPrice > 0.0 && g_slPrice < g_entryPrice);
+   bool pendingSellSide = (!g_entryLocked && g_slPrice > 0.0 && g_entryPrice > 0.0 && g_slPrice > g_entryPrice);
    double pendingRr1 = 0.0;
    double pendingRr2 = 0.0;
    string pendingRrText = "TP1 -- / TP2 --";
    if(pendingBuySide)
    {
       pendingRr1 = RewardRisk(true, g_entryPrice, g_slPrice, g_tp1Price);
-      pendingRr2 = RewardRisk(true, g_entryPrice, g_slPrice, g_tp2Price);
+      if(g_pending.ticket == 0 || g_pending.partial)
+         pendingRr2 = RewardRisk(true, g_entryPrice, g_slPrice, g_tp2Price);
       pendingRrText = "多  " + (pendingRr1 > 0.0 ? DoubleToString(pendingRr1, 2) : "--") + " / " + (pendingRr2 > 0.0 ? DoubleToString(pendingRr2, 2) : "--");
    }
    else if(pendingSellSide)
    {
       pendingRr1 = RewardRisk(false, g_entryPrice, g_slPrice, g_tp1Price);
-      pendingRr2 = RewardRisk(false, g_entryPrice, g_slPrice, g_tp2Price);
+      if(g_pending.ticket == 0 || g_pending.partial)
+         pendingRr2 = RewardRisk(false, g_entryPrice, g_slPrice, g_tp2Price);
       pendingRrText = "空  " + (pendingRr1 > 0.0 ? DoubleToString(pendingRr1, 2) : "--") + " / " + (pendingRr2 > 0.0 ? DoubleToString(pendingRr2, 2) : "--");
    }
    SetLabel(Obj("V_PENDRR"), pendingRrText);
@@ -1169,7 +1306,7 @@ void UpdatePanel()
    ObjectSetString(0, Obj("BE"), OBJPROP_TEXT, g_moveBE ? "TP1后保本: 开" : "TP1后保本: 关");
    ObjectSetInteger(0, Obj("BE"), OBJPROP_BGCOLOR, g_moveBE ? C'24,96,72' : C'40,48,64');
    SetLabel(Obj("V_PCT"), "TP1 平 " + DoubleToString(g_tp1ClosePercent, 0) + "%");
-   SetLabel(Obj("STATUS"), g_status, clrSilver);
+   SetLabel(Obj("STATUS"), g_status, g_statusAlert ? clrTomato : clrSilver);
 
    // 当前方向对应的按钮更亮，另一个变暗，减少点错方向。
    ObjectSetInteger(0, Obj("BUY"), OBJPROP_BGCOLOR, slBelow ? C'18,132,78' : C'36,56,48');
@@ -1177,8 +1314,28 @@ void UpdatePanel()
 
    ENUM_ORDER_TYPE pendingType = ORDER_TYPE_BUY;
    string pendingName = "挂单";
-   bool canPending = DetectPending(pendingType, pendingName);
-   if(canPending)
+   string r2Text = g_entryLocked ? "入场价已锁定" : "入场放到 2R";
+   if(g_pending.ticket != 0)
+      r2Text = "规划另一张挂单";
+   else if(g_draftBesides != 0)
+      r2Text = "返回挂单 " + TicketText(g_draftBesides);
+   ObjectSetString(0, Obj("R2"), OBJPROP_TEXT, r2Text);
+   ObjectSetInteger(0, Obj("R2"), OBJPROP_BGCOLOR, g_entryLocked ? C'40,48,64' : C'54,72,48');
+   if(g_entryLocked)
+   {
+      ObjectSetString(0, Obj("PENDING"), OBJPROP_TEXT, "挂单已锁");
+      ObjectSetInteger(0, Obj("PENDING"), OBJPROP_BGCOLOR, C'40,48,64');
+      if(g_entryTicket != 0)
+         UpdatePriceLabel("ENTRYLBL", g_entryPrice, "入场已锁 " + TicketText(g_entryTicket) + "  " + DoubleToString(g_entryPrice, _Digits), clrBlack);
+   }
+   else if(g_pending.ticket != 0)
+   {
+      string binding = TicketText(g_pending.ticket) + "  " + DoubleToString(g_pending.volume, VolumeDigits()) + " 手";
+      ObjectSetString(0, Obj("PENDING"), OBJPROP_TEXT, g_panelCollapsed ? "改单中" : "拖线改单  " + binding);
+      ObjectSetInteger(0, Obj("PENDING"), OBJPROP_BGCOLOR, C'36,64,96');
+      UpdatePriceLabel("ENTRYLBL", g_entryPrice, "挂单 " + binding + (g_pending.partial ? " 分批" : " TP1全平"), clrBlack);
+   }
+   else if(DetectPending(pendingType, pendingName))
    {
       bool pendingBuy = (pendingType == ORDER_TYPE_BUY_LIMIT || pendingType == ORDER_TYPE_BUY_STOP);
       double pendingLots = CalcLots(pendingBuy ? ORDER_TYPE_BUY : ORDER_TYPE_SELL, g_entryPrice, g_slPrice);
@@ -1193,19 +1350,41 @@ void UpdatePanel()
       ObjectSetInteger(0, Obj("PENDING"), OBJPROP_BGCOLOR, C'36,64,96');
       UpdatePriceLabel("ENTRYLBL", g_entryPrice > 0.0 ? g_entryPrice : bid, "入场  拖离现价后挂单", clrBlack);
    }
+   ShowPanelObject("ENTRYLBL", !g_entryLocked || g_entryTicket != 0);
    ObjectSetString(0, Obj("EXPIRY"), OBJPROP_TEXT, "有效时间: " + PendingExpiryText());
+   ObjectSetString(0, Obj("CANCELTP"), OBJPROP_TEXT, g_cancelIfTpHit ? "止盈先到撤单: 开" : "止盈先到撤单: 关");
+   ObjectSetInteger(0, Obj("CANCELTP"), OBJPROP_BGCOLOR, g_cancelIfTpHit ? C'24,96,72' : C'40,48,64');
 
    UpdateDragHandles();
    ChartRedraw(0);
 }
 
 // 更新状态栏，同时写到 MT5 的“专家”日志里，方便事后查看。
+void SetStatusLevel(const string text, const bool alert)
+{
+   bool changed = (text != g_status || alert != g_statusAlert);
+   g_status = text;
+   g_statusAlert = alert;
+   if(g_panelReady)
+      SetLabel(Obj("STATUS"), g_status, g_statusAlert ? clrTomato : clrSilver);
+   if(changed)
+      Print("RiskManager: ", text);
+}
+
 void SetStatus(const string text)
 {
-   g_status = text;
-   if(g_panelReady)
-      SetLabel(Obj("STATUS"), g_status, clrSilver);
-   Print("RiskManager: ", text);
+   SetStatusLevel(text, false);
+}
+
+// 实盘上部分止盈没就绪时，状态栏变红并弹窗，避免再静默跳过。
+void SetAlertStatus(const string text)
+{
+   if(text != g_lastAlert)
+   {
+      Alert("RiskManager: ", text);
+      g_lastAlert = text;
+   }
+   SetStatusLevel(text, true);
 }
 
 //+------------------------------------------------------------------+
@@ -1467,32 +1646,251 @@ string PendingOrderKey(const ulong order, const string field)
    return "RM.O." + IntegerToString((long)order) + "." + field;
 }
 
-void RememberPendingOrder(const ulong order)
+void RememberPendingOrder(const ulong order, const bool partial)
 {
    if(order == 0)
       return;
-   GlobalVariableSet(PendingOrderKey(order, "TP1"), g_tp1Price);
-   GlobalVariableSet(PendingOrderKey(order, "TP2"), g_tp2Price);
+   GlobalVariableSet(PendingOrderKey(order, "TP1"), NormalizePrice(g_tp1Price));
+   GlobalVariableSet(PendingOrderKey(order, "TP2"), partial ? NormalizePrice(g_tp2Price) : 0.0);
    GlobalVariableSet(PendingOrderKey(order, "PCT"), g_tp1ClosePercent);
    GlobalVariableSet(PendingOrderKey(order, "BE"), g_moveBE ? 1.0 : 0.0);
-   GlobalVariableSet(PendingOrderKey(order, "PART"), g_partialEnable ? 1.0 : 0.0);
+   GlobalVariableSet(PendingOrderKey(order, "PART"), partial ? 1.0 : 0.0);
+   GlobalVariableSet(PendingOrderKey(order, "ENTRY"), NormalizePrice(g_entryPrice));
+   GlobalVariableSet(PendingOrderKey(order, "SL"), NormalizePrice(g_slPrice));
+}
+
+// 原生拖单由 MT5 直接发给服务器。只读取确认后的价格，绝不再发反向改单。
+// 只有入场、SL、TP2 确实等距平移，才把本地 TP1 平移相同距离。
+void SyncPendingTargets(const ulong order, const double entry, const double sl, const double tp)
+{
+   if(!GlobalVariableCheck(PendingOrderKey(order, "PART")) ||
+      !GlobalVariableCheck(PendingOrderKey(order, "TP1")) || entry <= 0.0)
+      return;
+   bool partial = GlobalVariableGet(PendingOrderKey(order, "PART")) > 0.5;
+   double oldEntry = GlobalVariableGet(PendingOrderKey(order, "ENTRY"));
+   double oldSL = GlobalVariableGet(PendingOrderKey(order, "SL"));
+   double oldTP = GlobalVariableGet(PendingOrderKey(order, partial ? "TP2" : "TP1"));
+   if(entry == oldEntry && sl == oldSL && tp == oldTP)
+      return;
+
+   double delta = entry - oldEntry;
+   double tolerance = TickSize() * 0.25;
+   if(partial && oldEntry > 0.0 && oldSL > 0.0 && oldTP > 0.0 && sl > 0.0 && tp > 0.0 &&
+      MathAbs(delta) > tolerance && MathAbs(sl - oldSL - delta) < tolerance && MathAbs(tp - oldTP - delta) < tolerance)
+   {
+      double tp1 = GlobalVariableGet(PendingOrderKey(order, "TP1"));
+      if(tp1 > 0.0)
+         GlobalVariableSet(PendingOrderKey(order, "TP1"), NormalizePrice(tp1 + delta));
+   }
+   GlobalVariableSet(PendingOrderKey(order, "ENTRY"), entry);
+   GlobalVariableSet(PendingOrderKey(order, "SL"), sl);
+   GlobalVariableSet(PendingOrderKey(order, partial ? "TP2" : "TP1"), tp);
+   Print("RiskManager: ", TicketText(order), " 同步挂单 入场=", entry, " SL=", sl,
+         " TP1=", GlobalVariableGet(PendingOrderKey(order, "TP1")), " 服务器TP=", tp);
+}
+
+bool ReadSinglePending(PendingView &view)
+{
+   ZeroMemory(view);
+   ulong ticket = 0;
+   for(int i = OrdersTotal() - 1; i >= 0; i--)
+   {
+      ulong id = OrderGetTicket(i);
+      if(id == 0 || OrderGetString(ORDER_SYMBOL) != _Symbol || OrderGetInteger(ORDER_MAGIC) != (long)InpMagic)
+         continue;
+      if(ticket != 0)
+         return false;
+      ticket = id;
+   }
+   if(ticket == 0 || !OrderSelect(ticket) || OrderGetInteger(ORDER_STATE) != ORDER_STATE_PLACED ||
+      !GlobalVariableCheck(PendingOrderKey(ticket, "PART")) || !GlobalVariableCheck(PendingOrderKey(ticket, "TP1")))
+      return false;
+   view.type = (ENUM_ORDER_TYPE)OrderGetInteger(ORDER_TYPE);
+   if(view.type != ORDER_TYPE_BUY_LIMIT && view.type != ORDER_TYPE_BUY_STOP &&
+      view.type != ORDER_TYPE_SELL_LIMIT && view.type != ORDER_TYPE_SELL_STOP)
+      return false;
+   view.ticket = ticket;
+   view.entry = OrderGetDouble(ORDER_PRICE_OPEN);
+   view.sl = OrderGetDouble(ORDER_SL);
+   view.tp = OrderGetDouble(ORDER_TP);
+   view.volume = OrderGetDouble(ORDER_VOLUME_CURRENT);
+   view.timeType = (ENUM_ORDER_TYPE_TIME)OrderGetInteger(ORDER_TYPE_TIME);
+   view.expiry = (datetime)OrderGetInteger(ORDER_TIME_EXPIRATION);
+   SyncPendingTargets(ticket, view.entry, view.sl, view.tp);
+   view.partial = GlobalVariableGet(PendingOrderKey(ticket, "PART")) > 0.5;
+   view.tp1 = GlobalVariableGet(PendingOrderKey(ticket, "TP1"));
+   return true;
+}
+
+void RefreshPendingLines()
+{
+   PendingView view;
+   if(g_entryLocked || !ReadSinglePending(view))
+   {
+      if(g_pending.ticket != 0 && !g_entryLocked)
+         RestoreLevelDrag();
+      ZeroMemory(g_pending);
+      if(g_entryLocked || (g_draftBesides != 0 && !OrderSelect(g_draftBesides)))
+         g_draftBesides = 0;
+      return;
+   }
+   if(g_draftBesides == view.ticket)
+   {
+      ZeroMemory(g_pending);
+      return;
+   }
+   g_draftBesides = 0;
+   bool changed = !SamePending(g_pending, view);
+   g_pending = view;
+   ShowManagedPrice("ENTRY", g_entryPrice, view.entry);
+   ShowManagedPrice("SL", g_slPrice, view.sl);
+   ShowManagedPrice("TP1", g_tp1Price, view.tp1);
+   if(view.partial)
+      ShowManagedPrice("TP2", g_tp2Price, view.tp);
+   if(changed)
+   {
+      bool buy = view.type == ORDER_TYPE_BUY_LIMIT || view.type == ORDER_TYPE_BUY_STOP;
+      if(view.sl <= 0.0 || view.tp <= 0.0)
+         SetAlertStatus(TicketText(view.ticket) + " 挂单缺少 SL 或 TP，请在 MT5 补上");
+      else if(view.partial && (view.tp1 <= 0.0 || (buy ? (view.tp1 <= view.entry || view.tp1 >= view.tp)
+                                                     : (view.tp1 >= view.entry || view.tp1 <= view.tp))))
+         SetAlertStatus(TicketText(view.ticket) + " TP1 不在入场和 TP2 之间，请调整");
+   }
+}
+
+bool SamePending(const PendingView &a, const PendingView &b)
+{
+   return a.ticket == b.ticket && a.type == b.type && a.entry == b.entry && a.sl == b.sl &&
+          a.tp == b.tp && a.tp1 == b.tp1 && a.volume == b.volume && a.partial == b.partial &&
+          a.timeType == b.timeType && a.expiry == b.expiry;
+}
+
+// 黄线只改入场；止盈模式取自该单而不是当前面板。已有挂单不能直接修改手数。
+bool ValidatePendingDrag(const PendingView &p, const int line, string &reason)
+{
+   bool buy = p.type == ORDER_TYPE_BUY_LIMIT || p.type == ORDER_TYPE_BUY_STOP;
+   bool above = p.type == ORDER_TYPE_BUY_STOP || p.type == ORDER_TYPE_SELL_LIMIT;
+   double market = buy ? AskPrice() : BidPrice();
+   if(p.entry <= 0.0 || p.sl <= 0.0 || p.tp1 <= 0.0 || p.tp <= 0.0 || p.volume <= 0.0 || market <= 0.0)
+      reason = "价格或手数无效，请核对挂单";
+   else if(line == 4 && (above ? p.entry < market + PendingAway() : p.entry > market - PendingAway()))
+      reason = "入场太近或会改变挂单类型";
+   else if(!CheckEntryStops(buy, p.entry, p.sl, p.tp, reason))
+      return false;
+   else if(p.partial && (buy ? (p.tp1 <= p.entry || p.tp1 >= p.tp) : (p.tp1 >= p.entry || p.tp1 <= p.tp)))
+      reason = "TP1 必须在入场与 TP2 之间";
+   else if(g_cancelIfTpHit && (buy ? BidPrice() >= p.tp1 : AskPrice() <= p.tp1))
+      reason = "报价已到 TP1，拒绝改单";
+   else if(line == 1 || line == 4)
+   {
+      double loss = 0.0;
+      double budget = AccountInfoDouble(ACCOUNT_EQUITY) * g_riskPercent / 100.0;
+      if(!CalcLossPerLot(buy ? ORDER_TYPE_BUY : ORDER_TYPE_SELL, p.entry, p.sl, loss) ||
+         loss * p.volume > budget + 1e-8)
+         reason = "原手数超风险或风险无法计算";
+   }
+   return reason == "";
+}
+
+void ApplyPendingDrag(const int line)
+{
+   PendingView p;
+   string tag = TicketText(g_pending.ticket);
+   if(g_pending.ticket == 0 || HasAnySymbolPosition() || !ReadSinglePending(p) || !SamePending(p, g_pending))
+   {
+      SetStatus(tag + " 挂单已变化，本次拖动取消");
+      return;
+   }
+   if(line == 1)
+      p.sl = g_slPrice;
+   else if(line == 2)
+   {
+      p.tp1 = g_tp1Price;
+      if(!p.partial)
+         p.tp = p.tp1;
+   }
+   else if(line == 3 && p.partial)
+      p.tp = g_tp2Price;
+   else if(line == 4)
+      p.entry = g_entryPrice;
+   else
+      return;
+   if(SamePending(p, g_pending))
+      return;
+   string reason = "";
+   if(!ValidatePendingDrag(p, line, reason) || !TerminalAllowsTrade(reason))
+   {
+      SetStatus(tag + " 未修改：" + reason);
+      return;
+   }
+   if(line == 2 && p.partial)
+   {
+      if(!OrderSelect(p.ticket) || OrderGetInteger(ORDER_STATE) != ORDER_STATE_PLACED ||
+         !GlobalVariableSetOnCondition(PendingOrderKey(p.ticket, "TP1"), p.tp1, g_pending.tp1))
+      {
+         SetStatus(tag + " 本地 TP1 未修改，请核对");
+         return;
+      }
+      SetStatus(tag + " 本地 TP1 已改到 " + DoubleToString(p.tp1, _Digits));
+      return;
+   }
+
+   MqlTradeRequest req = {};
+   MqlTradeResult res = {};
+   req.action = TRADE_ACTION_MODIFY;
+   req.order = p.ticket;
+   req.symbol = _Symbol;
+   req.magic = InpMagic;
+   req.type = p.type;
+   req.price = p.entry;
+   req.sl = p.sl;
+   req.tp = p.tp;
+   req.type_time = p.timeType;
+   req.expiration = p.expiry;
+   req.type_filling = ORDER_FILLING_RETURN;
+   if(!OrderSend(req, res) || (res.retcode != TRADE_RETCODE_DONE && res.retcode != TRADE_RETCODE_PLACED))
+   {
+      SetStatus(tag + " 改单失败 " + IntegerToString((int)res.retcode) + " " + res.comment);
+      return;
+   }
+   // 只有从订单读回的价格才能写入本地记录；服务器未确认时不能先改止盈。
+   PendingView confirmed;
+   if(ReadSinglePending(confirmed) && SamePending(confirmed, p))
+      SetStatus(tag + " 已同步 " + DragLineName(line));
+   else
+      SetStatus(tag + " 已请求改单，请核对成交与挂单");
 }
 
 void CopyPendingToPosition(const ulong order, const ulong ticket)
 {
    if(order == 0 || ticket == 0 || !GlobalVariableCheck(PendingOrderKey(order, "TP1")))
       return;
+   // 改单后立即成交时可能来不及刷新图表。按最终订单价格补同步，不用滑点后的成交价推算。
+   if(HistoryOrderSelect(order) && HistoryOrderGetInteger(order, ORDER_STATE) == ORDER_STATE_FILLED &&
+      HistoryOrderGetString(order, ORDER_SYMBOL) == _Symbol && HistoryOrderGetInteger(order, ORDER_MAGIC) == (long)InpMagic)
+      SyncPendingTargets(order, HistoryOrderGetDouble(order, ORDER_PRICE_OPEN),
+                         HistoryOrderGetDouble(order, ORDER_SL), HistoryOrderGetDouble(order, ORDER_TP));
    GlobalVariableSet(TicketKey(ticket, "TP1"), GlobalVariableGet(PendingOrderKey(order, "TP1")));
    GlobalVariableSet(TicketKey(ticket, "TP2"), GlobalVariableGet(PendingOrderKey(order, "TP2")));
    GlobalVariableSet(TicketKey(ticket, "PCT"), GlobalVariableGet(PendingOrderKey(order, "PCT")));
    GlobalVariableSet(TicketKey(ticket, "BE"), GlobalVariableGet(PendingOrderKey(order, "BE")));
    GlobalVariableSet(TicketKey(ticket, "PART"), GlobalVariableGet(PendingOrderKey(order, "PART")));
    GlobalVariableSet(TicketKey(ticket, "DONE"), 0.0);
+   ForgetPendingOrder(order);
+}
+
+// 挂单成交、撤单或到期后，清掉当时记下的止盈设置。
+void ForgetPendingOrder(const ulong order)
+{
+   if(order == 0)
+      return;
    GlobalVariableDel(PendingOrderKey(order, "TP1"));
    GlobalVariableDel(PendingOrderKey(order, "TP2"));
    GlobalVariableDel(PendingOrderKey(order, "PCT"));
    GlobalVariableDel(PendingOrderKey(order, "BE"));
    GlobalVariableDel(PendingOrderKey(order, "PART"));
+   GlobalVariableDel(PendingOrderKey(order, "ENTRY"));
+   GlobalVariableDel(PendingOrderKey(order, "SL"));
 }
 
 string PendingExpiryText()
@@ -1583,11 +1981,47 @@ bool SendPending(const ENUM_ORDER_TYPE type, const double volume, const double p
       return false;
    }
    orderTicket = res.order;
+   if(orderTicket == 0)
+      orderTicket = FindNewestPendingTicket();
    return true;
+}
+
+// 有的经纪商挂单成功后不回传订单号，这时按本 EA 最新一张挂单补上。
+ulong FindNewestPendingTicket()
+{
+   ulong newest = 0;
+   datetime newestTime = 0;
+   for(int i = OrdersTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = OrderGetTicket(i);
+      if(ticket == 0 || !OrderSelect(ticket))
+         continue;
+      if(OrderGetInteger(ORDER_MAGIC) != (long)InpMagic)
+         continue;
+      if(OrderGetString(ORDER_SYMBOL) != _Symbol)
+         continue;
+      ENUM_ORDER_TYPE type = (ENUM_ORDER_TYPE)OrderGetInteger(ORDER_TYPE);
+      if(type != ORDER_TYPE_BUY_LIMIT && type != ORDER_TYPE_BUY_STOP && type != ORDER_TYPE_BUY_STOP_LIMIT
+         && type != ORDER_TYPE_SELL_LIMIT && type != ORDER_TYPE_SELL_STOP && type != ORDER_TYPE_SELL_STOP_LIMIT)
+         continue;
+      datetime t = (datetime)OrderGetInteger(ORDER_TIME_SETUP);
+      if(t >= newestTime)
+      {
+         newestTime = t;
+         newest = ticket;
+      }
+   }
+   return newest;
 }
 
 void PlacePending()
 {
+   // 先看用户点击时显示的模式，防止这张单刚撤掉时按钮变成重新下单。
+   if(g_pending.ticket != 0)
+   {
+      SetStatus(TicketText(g_pending.ticket) + " 拖右侧色块改单，不重复挂单");
+      return;
+   }
    uint now = GetTickCount();
    if(g_lastTradeMs != 0 && (now - g_lastTradeMs) < 800)
       return;
@@ -1599,6 +2033,16 @@ void PlacePending()
       return;
    }
    SyncLinesFromChart();
+   if(g_pending.ticket != 0)
+   {
+      SetStatus("已绑定挂单 " + TicketText(g_pending.ticket) + "，未新建");
+      return;
+   }
+   if(g_entryLocked)
+   {
+      SetStatus("持仓中，入场线和新挂单已锁定");
+      return;
+   }
    ENUM_ORDER_TYPE type = ORDER_TYPE_BUY;
    string label = "";
    if(!DetectPending(type, label))
@@ -1612,39 +2056,38 @@ void PlacePending()
    double sl = NormalizePrice(g_slPrice);
    double tp1 = NormalizePrice(g_tp1Price);
    double tp2 = NormalizePrice(g_tp2Price);
-   double brokerTP = g_partialEnable ? tp2 : tp1;
-
-   if(!CheckEntryStops(isBuy, entry, sl, g_partialEnable ? 0.0 : brokerTP, reason))
-   {
-      SetStatus(reason);
-      return;
-   }
-   if(g_partialEnable)
-   {
-      if((isBuy && tp1 <= entry) || (!isBuy && tp1 >= entry))
-      {
-         SetStatus(isBuy ? "做多挂单时 TP1 必须高于入场价" : "做空挂单时 TP1 必须低于入场价");
-         return;
-      }
-   }
-   if(g_partialEnable && tp2 > 0.0)
-   {
-      if((isBuy && tp2 <= tp1) || (!isBuy && tp2 >= tp1))
-      {
-         SetStatus(isBuy ? "做多时 TP2 应高于 TP1" : "做空时 TP2 应低于 TP1");
-         return;
-      }
-      if(!CheckEntryStops(isBuy, entry, sl, tp2, reason))
-      {
-         SetStatus(reason);
-         return;
-      }
-   }
-
    double lots = CalcLots(isBuy ? ORDER_TYPE_BUY : ORDER_TYPE_SELL, entry, sl);
    if(lots <= 0.0)
    {
       SetStatus("计算出的手数低于最小手数，请加大风险或缩小止损距离");
+      return;
+   }
+   bool partial = UsePartialTP(lots);
+   double brokerTP = partial ? tp2 : tp1;
+   if(tp1 <= 0.0)
+   {
+      SetStatus("请先设置有效的 TP1");
+      return;
+   }
+   if(!CheckEntryStops(isBuy, entry, sl, brokerTP, reason))
+   {
+      SetStatus(reason);
+      return;
+   }
+   if(partial && (isBuy ? tp1 <= entry : tp1 >= entry))
+   {
+      SetStatus(isBuy ? "做多挂单时 TP1 必须高于入场价" : "做空挂单时 TP1 必须低于入场价");
+      return;
+   }
+   if(partial && tp2 > 0.0 && (isBuy ? tp2 <= tp1 : tp2 >= tp1))
+   {
+      SetStatus(isBuy ? "做多时 TP2 应高于 TP1" : "做空时 TP2 应低于 TP1");
+      return;
+   }
+   // 开关打开时，止盈已经先到了就不挂。关掉后仍允许挂出。
+   if(g_cancelIfTpHit && ((isBuy && BidPrice() >= tp1) || (!isBuy && AskPrice() <= tp1)))
+   {
+      SetStatus("止盈已经打到，不再挂这张单");
       return;
    }
 
@@ -1653,9 +2096,11 @@ void PlacePending()
    if(!SendPending(type, lots, entry, sl, brokerTP, orderTicket))
       return;
 
-   RememberPendingOrder(orderTicket);
+   RememberPendingOrder(orderTicket, partial);
+   g_draftBesides = 0;
    SaveState();
-   SetStatus(label + " 已挂出 " + DoubleToString(lots, VolumeDigits()) + " 手  入场 " + DoubleToString(entry, _Digits)
+   string mode = g_partialEnable && !partial ? " TP1 全平" : "";
+   SetStatus(label + " " + TicketText(orderTicket) + mode + " 已挂出 " + DoubleToString(lots, VolumeDigits()) + " 手  入场 " + DoubleToString(entry, _Digits)
              + "  有效 " + PendingExpiryText());
    UpdatePanel();
 }
@@ -1685,6 +2130,10 @@ ulong FindNewestManagedTicket()
 }
 
 bool IsManagedTicket(const ulong ticket);
+ulong FindNewestPendingTicket();
+ulong PositionTicketByIdentifier(const ulong ident);
+void RecoverPendingFills();
+string TicketText(const ulong ticket);
 
 // 本 EA 在当前品种上是否已经有持仓。
 bool HasManagedPosition()
@@ -1716,16 +2165,92 @@ bool HasAnySymbolPosition()
 
 // 开仓成功后，把这张单当时的止盈设置记下来。
 // 接管或开仓后，拖线会再通过 ApplyLinesToManagedPositions() 同步到这些持仓。
-void RememberTrade(const ulong ticket)
+void RememberTrade(const ulong ticket, const bool partial)
 {
    if(ticket == 0)
       return;
-   GlobalVariableSet(TicketKey(ticket, "TP1"), g_tp1Price);
-   GlobalVariableSet(TicketKey(ticket, "TP2"), g_tp2Price);
+   GlobalVariableSet(TicketKey(ticket, "TP1"), NormalizePrice(g_tp1Price));
+   GlobalVariableSet(TicketKey(ticket, "TP2"), partial ? NormalizePrice(g_tp2Price) : 0.0);
    GlobalVariableSet(TicketKey(ticket, "PCT"), g_tp1ClosePercent);
    GlobalVariableSet(TicketKey(ticket, "BE"), g_moveBE ? 1.0 : 0.0);
-   GlobalVariableSet(TicketKey(ticket, "PART"), g_partialEnable ? 1.0 : 0.0);
+   GlobalVariableSet(TicketKey(ticket, "PART"), partial ? 1.0 : 0.0);
    GlobalVariableSet(TicketKey(ticket, "DONE"), 0.0);
+}
+
+// 用持仓识别号找回当前持仓号。识别号通常等于开仓订单号，持仓号偶尔会不一样。
+ulong PositionTicketByIdentifier(const ulong ident)
+{
+   if(ident == 0)
+      return 0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket == 0 || !PositionSelectByTicket(ticket))
+         continue;
+      if((ulong)PositionGetInteger(POSITION_IDENTIFIER) == ident)
+         return ticket;
+   }
+   return 0;
+}
+
+bool SelectHistoryDeal(const ulong deal)
+{
+   if(deal == 0)
+      return false;
+   if(HistoryDealSelect(deal))
+      return true;
+   HistorySelect(TimeCurrent() - 86400, TimeCurrent() + 60);
+   return HistoryDealSelect(deal);
+}
+
+string TicketText(const ulong ticket)
+{
+   return "#" + IntegerToString((long)ticket);
+}
+
+// TP1 可能直接触发整单平仓。只能恢复能对应到本持仓的记录，不能猜测止盈价。
+void RecoverPendingFills()
+{
+   int recovered = 0;
+   ulong recoveredTicket = 0;
+
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket == 0 || !PositionSelectByTicket(ticket))
+         continue;
+      if(PositionGetInteger(POSITION_MAGIC) != (long)InpMagic)
+         continue;
+      if(PositionGetString(POSITION_SYMBOL) != _Symbol)
+         continue;
+      if(GlobalVariableCheck(TicketKey(ticket, "TP1")) && GlobalVariableCheck(TicketKey(ticket, "PART")))
+         continue;
+
+      ulong ident = (ulong)PositionGetInteger(POSITION_IDENTIFIER);
+      if(GlobalVariableCheck(PendingOrderKey(ident, "TP1")))
+         CopyPendingToPosition(ident, ticket);
+
+      if(TradeArmed(ticket))
+      {
+         recovered++;
+         recoveredTicket = ticket;
+      }
+   }
+
+   if(recovered == 1)
+      SetStatus("已恢复持仓 " + TicketText(recoveredTicket) + " 的止盈设置");
+   else if(recovered > 1)
+      SetStatus("已恢复 " + IntegerToString(recovered) + " 笔持仓的止盈设置");
+}
+
+bool TradeArmed(const ulong ticket)
+{
+   if(!GlobalVariableCheck(TicketKey(ticket, "TP1")) || !GlobalVariableCheck(TicketKey(ticket, "PART")))
+      return false;
+   if(GlobalVariableGet(TicketKey(ticket, "PART")) <= 0.5)
+      return true;  // 整单使用服务器 TP1，不需要本地再发平仓请求。
+   double pct = GlobalVariableGet(TicketKey(ticket, "PCT"));
+   return pct > 0.0 && pct < 100.0 && GlobalVariableCheck(TicketKey(ticket, "DONE"));
 }
 
 // 这张持仓是否由本 EA 管理：自己开的，或者后来点了“接管持仓”。
@@ -1750,6 +2275,7 @@ void ForgetTrade(const ulong ticket)
    GlobalVariableDel(TicketKey(ticket, "PART"));
    GlobalVariableDel(TicketKey(ticket, "DONE"));
    GlobalVariableDel(TicketKey(ticket, "TAKE"));
+   GlobalVariableDel(TicketKey(ticket, "TP1RETRY"));
 }
 
 // 平掉指定持仓的一部分或全部手数。
@@ -1812,6 +2338,11 @@ bool CloseVolume(const ulong ticket, double volume)
 // 修改已有持仓的止损和止盈。TP1 之后推保本时会用到。
 bool ModifySLTP(const ulong ticket, const double sl, const double tp)
 {
+   if(!PositionSelectByTicket(ticket))
+      return false;
+   // 只拖本地 TP1 时，服务器上的 SL / TP2 可能根本没变。
+   if(PositionGetDouble(POSITION_SL) == sl && PositionGetDouble(POSITION_TP) == tp)
+      return true;
    MqlTradeRequest req;
    MqlTradeResult  res;
    ZeroMemory(req);
@@ -1830,12 +2361,52 @@ bool ModifySLTP(const ulong ticket, const double sl, const double tp)
    return true;
 }
 
+// 实际成交量可能少于申请量，或在 TP1 前被手动减仓。只用这笔持仓自己的 TP1。
+// 未到价先改服务器止盈；若到价时还没改成功，才尝试按当前剩余手数全平。
+void UseFullTP1(const ulong ticket, const double tp1, const bool hit)
+{
+   if(!PositionSelectByTicket(ticket))
+      return;
+   string retryKey = TicketKey(ticket, "TP1RETRY");
+   if(PositionGetDouble(POSITION_TP) != tp1)
+   {
+      // 正数表示上次改 TP，负数表示上次请求全平。到价时不等改 TP 的冷却时间。
+      double last = GlobalVariableGet(retryKey);
+      double now = (double)TimeCurrent();
+      if((hit ? last < 0 : last > 0) && now - MathAbs(last) < 5.0)
+         return;
+      GlobalVariableSet(retryKey, hit ? -now : now);
+      if(hit)
+      {
+         if(!CloseVolume(ticket, PositionGetDouble(POSITION_VOLUME)))
+            SetAlertStatus(TicketText(ticket) + " TP1 全平请求失败，请核对持仓");
+         else
+            SetStatus(TicketText(ticket) + " 无法拆分，已请求 TP1 全平");
+         return;
+      }
+      if(!ModifySLTP(ticket, PositionGetDouble(POSITION_SL), tp1))
+      {
+         SetAlertStatus(TicketText(ticket) + " 设置 TP1 全平失败，请核对止盈");
+         return;
+      }
+      if(!PositionSelectByTicket(ticket) || PositionGetDouble(POSITION_TP) != tp1)
+         return;  // 等服务器确认，不能提前停止监控。
+   }
+   GlobalVariableDel(retryKey);
+   GlobalVariableSet(TicketKey(ticket, "PART"), 0.0);
+   GlobalVariableSet(TicketKey(ticket, "TP2"), 0.0);
+   SetStatus(TicketText(ticket) + " 无法拆分，服务器 TP1 全平 " + DoubleToString(tp1, _Digits));
+}
+
 //+------------------------------------------------------------------+
 //| 部分止盈管理                                                      |
 //| 每次报价跳动都会检查：价格有没有碰到这张单当初记下的 TP1。         |
 //+------------------------------------------------------------------+
 void ManageOpenTrades()
 {
+   RecoverPendingFills();
+   string warning = "";
+
    for(int i = PositionsTotal() - 1; i >= 0; i--)
    {
       ulong ticket = PositionGetTicket(i);
@@ -1843,52 +2414,54 @@ void ManageOpenTrades()
          continue;
       if(!IsManagedTicket(ticket))
          continue;
-      if(!GlobalVariableCheck(TicketKey(ticket, "TP1")))
+      if(!TradeArmed(ticket))
+      {
+         warning = TicketText(ticket) + " 止盈记录不完整，请核对";
          continue;
+      }
 
       bool partial = (GlobalVariableGet(TicketKey(ticket, "PART")) > 0.5);
       bool done    = (GlobalVariableGet(TicketKey(ticket, "DONE")) > 0.5);
       if(!partial || done)
          continue;
 
-      double tp1 = GlobalVariableGet(TicketKey(ticket, "TP1"));
+      double tp1 = NormalizePrice(GlobalVariableGet(TicketKey(ticket, "TP1")));
       double pct = GlobalVariableGet(TicketKey(ticket, "PCT"));
       bool moveBE = (GlobalVariableGet(TicketKey(ticket, "BE")) > 0.5);
       ENUM_POSITION_TYPE ptype = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
       double bid = BidPrice();
       double ask = AskPrice();
-      bool hit = false;
-
       // 多单看 Bid 有没有涨到 TP1；空单看 Ask 有没有跌到 TP1。
       // TP1 必须在开仓价的盈利一侧，避免被拖到错误一侧后立刻误平仓。
       double openPrice = PositionGetDouble(POSITION_PRICE_OPEN);
-      if(ptype == POSITION_TYPE_BUY && tp1 > openPrice && bid >= tp1)
-         hit = true;
-      if(ptype == POSITION_TYPE_SELL && tp1 < openPrice && ask <= tp1)
-         hit = true;
+      bool isBuy = (ptype == POSITION_TYPE_BUY);
+      if(tp1 <= 0.0 || (isBuy ? tp1 <= openPrice : tp1 >= openPrice))
+      {
+         warning = TicketText(ticket) + " TP1 方向无效，请核对";
+         continue;
+      }
+      if(bid <= 0.0 || ask <= 0.0)
+         continue;
+      bool hit = isBuy ? bid >= tp1 : ask <= tp1;
+      double volume = PositionGetDouble(POSITION_VOLUME);
+      if(volume <= 0.0 || SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN) <= 0.0
+         || SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP) <= 0.0 || SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX) <= 0.0)
+      {
+         warning = TicketText(ticket) + " 无法读取手数规则，请核对";
+         continue;
+      }
+      double closeVol = PartialCloseLots(volume, pct);
+      if(closeVol <= 0.0)
+      {
+         UseFullTP1(ticket, tp1, hit);
+         continue;
+      }
       if(!hit)
          continue;
 
-      double volume = PositionGetDouble(POSITION_VOLUME);
-      double closeVol = NormalizeVolumeDown(volume * pct / 100.0);
-      double remain = NormalizeDouble(volume - closeVol, VolumeDigits());
-      double vmin = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
-
-      // 例如总共只有 0.01 手，再平 50% 会小于最小手数，这时不强行拆单。
-      if(closeVol < vmin)
-      {
-         GlobalVariableSet(TicketKey(ticket, "DONE"), 1.0);
-         SetStatus("TP1 已到，但可平手数小于最小手数，未做部分平仓");
-         continue;
-      }
-
-      // 如果平完后剩下的手数小于最小手数，就干脆全部平掉。
-      if(remain > 0.0 && remain < vmin)
-         closeVol = volume;
-
       if(!CloseVolume(ticket, closeVol))
       {
-         SetStatus("TP1 部分平仓失败，稍后重试");
+         SetStatus("持仓 " + TicketText(ticket) + " TP1 部分平仓失败，稍后重试");
          continue;
       }
 
@@ -1908,8 +2481,12 @@ void ManageOpenTrades()
             ModifySLTP(ticket, be, tp);
       }
 
-      SetStatus("TP1 已部分止盈 " + DoubleToString(closeVol, VolumeDigits()) + " 手");
+      SetStatus("持仓 " + TicketText(ticket) + " TP1 已部分止盈 " + DoubleToString(closeVol, VolumeDigits()) + " 手");
    }
+   if(warning != "")
+      SetAlertStatus(warning);
+   else if(!g_statusAlert)
+      g_lastAlert = "";
 
    // 持仓已经不在了，就把对应记录清掉，避免全局变量越积越多。
    int total = GlobalVariablesTotal();
@@ -1922,7 +2499,7 @@ void ManageOpenTrades()
          continue;
       string ticketText = StringSubstr(name, 5, StringLen(name) - 5 - 4);
       ulong ticket = (ulong)StringToInteger(ticketText);
-      if(ticket > 0 && !PositionSelectByTicket(ticket))
+      if(ticket > 0 && !PositionSelectByTicket(ticket) && PositionTicketByIdentifier(ticket) == 0)
          ForgetTrade(ticket);
    }
 
@@ -1953,12 +2530,99 @@ void ManageOpenTrades()
       ulong orderTicket = (ulong)StringToInteger(orderText);
       if(orderTicket == 0 || OrderSelect(orderTicket))
          continue;
-      GlobalVariableDel(PendingOrderKey(orderTicket, "TP1"));
-      GlobalVariableDel(PendingOrderKey(orderTicket, "TP2"));
-      GlobalVariableDel(PendingOrderKey(orderTicket, "PCT"));
-      GlobalVariableDel(PendingOrderKey(orderTicket, "BE"));
-      GlobalVariableDel(PendingOrderKey(orderTicket, "PART"));
+      // 从活动订单消失不代表撤单。成交消息和持仓可能稍后才到。
+      if(HistoryOrderSelect(orderTicket))
+      {
+         long state = HistoryOrderGetInteger(orderTicket, ORDER_STATE);
+         if(state == ORDER_STATE_CANCELED || state == ORDER_STATE_EXPIRED || state == ORDER_STATE_REJECTED)
+            ForgetPendingOrder(orderTicket);
+      }
    }
+}
+
+// 撤掉一张还没成交的挂单。
+bool DeletePendingOrder(const ulong ticket)
+{
+   MqlTradeRequest req;
+   MqlTradeResult  res;
+   ZeroMemory(req);
+   ZeroMemory(res);
+   req.action = TRADE_ACTION_REMOVE;
+   req.order  = ticket;
+   req.symbol = _Symbol;
+   req.magic  = InpMagic;
+   if(!OrderSend(req, res) || (res.retcode != TRADE_RETCODE_DONE && res.retcode != TRADE_RETCODE_PLACED))
+   {
+      Print("RiskManager: 撤单失败 ticket=", ticket, " ret=", res.retcode, " ", res.comment);
+      return false;
+   }
+   return true;
+}
+
+//+------------------------------------------------------------------+
+//| 挂单还没成交，价格却先走到这张单当初记下的止盈，就撤单。           |
+//| 多单看 Bid，空单看 Ask，和持仓碰到 TP1 的判断保持一致。             |
+//+------------------------------------------------------------------+
+void ManagePendingOrders()
+{
+   double bid = BidPrice();
+   double ask = AskPrice();
+   int canceled = 0;
+   ulong lastTicket = 0;
+
+   for(int i = OrdersTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = OrderGetTicket(i);
+      if(ticket == 0 || !OrderSelect(ticket))
+         continue;
+      if(OrderGetInteger(ORDER_MAGIC) != (long)InpMagic)
+         continue;
+      if(OrderGetString(ORDER_SYMBOL) != _Symbol)
+         continue;
+
+      ENUM_ORDER_TYPE type = (ENUM_ORDER_TYPE)OrderGetInteger(ORDER_TYPE);
+      bool isBuy = (type == ORDER_TYPE_BUY_LIMIT || type == ORDER_TYPE_BUY_STOP || type == ORDER_TYPE_BUY_STOP_LIMIT);
+      bool isSell = (type == ORDER_TYPE_SELL_LIMIT || type == ORDER_TYPE_SELL_STOP || type == ORDER_TYPE_SELL_STOP_LIMIT);
+      if(!isBuy && !isSell)
+         continue;
+
+      if(OrderGetInteger(ORDER_STATE) != ORDER_STATE_PLACED)
+         continue;
+      double entry = OrderGetDouble(ORDER_PRICE_OPEN);
+      double serverTP = OrderGetDouble(ORDER_TP);
+      SyncPendingTargets(ticket, entry, OrderGetDouble(ORDER_SL), serverTP);
+      if(!g_cancelIfTpHit || bid <= 0.0 || ask <= 0.0)
+         continue;
+      double tp = 0.0;
+      // 优先用已同步的 TP1。部分止盈打开时，服务器上的 TP 是 TP2，
+      // 但第一止盈先到，就说明这波已经走完，不必再等入场。
+      if(GlobalVariableCheck(PendingOrderKey(ticket, "TP1")))
+         tp = GlobalVariableGet(PendingOrderKey(ticket, "TP1"));
+      else
+         tp = serverTP;
+      if(tp <= 0.0)
+         continue;
+
+      bool hit = false;
+      if(isBuy && tp > entry && bid >= tp)
+         hit = true;
+      if(isSell && tp < entry && ask <= tp)
+         hit = true;
+      if(!hit)
+         continue;
+
+      if(!DeletePendingOrder(ticket))
+         continue;
+
+      ForgetPendingOrder(ticket);
+      canceled++;
+      lastTicket = ticket;
+   }
+
+   if(canceled == 1)
+      SetStatus("挂单 #" + IntegerToString((long)lastTicket) + " 止盈已先达到，已撤单");
+   else if(canceled > 1)
+      SetStatus(IntegerToString(canceled) + " 张挂单止盈已先达到，已撤单");
 }
 
 //+------------------------------------------------------------------+
@@ -2001,57 +2665,27 @@ bool PlaceOrder(const bool isBuy)
    double sl = NormalizePrice(g_slPrice);
    double tp1 = NormalizePrice(g_tp1Price);
    double tp2 = NormalizePrice(g_tp2Price);
-   double brokerTP = 0.0;
-
-   if(g_partialEnable)
-   {
-      // 部分止盈打开时：TP1 由 EA 自己盯着，服务器上的止盈先挂到 TP2。
-      if(!CheckStops(isBuy, sl, 0.0, reason))
-      {
-         SetStatus(reason);
-         return false;
-      }
-      if((isBuy && tp1 <= ask) || (!isBuy && tp1 >= bid))
-      {
-         SetStatus(isBuy ? "做多时 TP1 必须高于现价" : "做空时 TP1 必须低于现价");
-         return false;
-      }
-      if(isBuy && tp2 > 0.0 && tp2 <= tp1)
-      {
-         SetStatus("做多时 TP2 应高于 TP1");
-         return false;
-      }
-      if(!isBuy && tp2 > 0.0 && tp2 >= tp1)
-      {
-         SetStatus("做空时 TP2 应低于 TP1");
-         return false;
-      }
-      if(tp2 > 0.0)
-      {
-         string tpReason = "";
-         if(!CheckStops(isBuy, sl, tp2, tpReason))
-         {
-            SetStatus(tpReason);
-            return false;
-         }
-         brokerTP = tp2;
-      }
-   }
-   else
-   {
-      // 关闭部分止盈时，整笔仓位直接用 TP1 作为服务器止盈。
-      brokerTP = tp1;
-      if(!CheckStops(isBuy, sl, brokerTP, reason))
-      {
-         SetStatus(reason);
-         return false;
-      }
-   }
-
    double lots = CalcLots(isBuy ? ORDER_TYPE_BUY : ORDER_TYPE_SELL, entry, sl);
    if(lots <= 0.0)
    {
       SetStatus("计算出的手数低于最小手数，请加大风险或缩小止损距离");
+      return false;
+   }
+   bool partial = UsePartialTP(lots);
+   double brokerTP = partial ? tp2 : tp1;
+   if(tp1 <= 0.0 || (isBuy ? tp1 <= ask : tp1 >= bid))
+   {
+      SetStatus(isBuy ? "做多时 TP1 必须高于现价" : "做空时 TP1 必须低于现价且大于零");
+      return false;
+   }
+   if(partial && tp2 > 0.0 && (isBuy ? tp2 <= tp1 : tp2 >= tp1))
+   {
+      SetStatus(isBuy ? "做多时 TP2 应高于 TP1" : "做空时 TP2 应低于 TP1");
+      return false;
+   }
+   if(!CheckStops(isBuy, sl, brokerTP, reason))
+   {
+      SetStatus(reason);
       return false;
    }
 
@@ -2060,11 +2694,12 @@ bool PlaceOrder(const bool isBuy)
       return false;
 
    ulong ticket = FindNewestManagedTicket();
-   RememberTrade(ticket);
+   RememberTrade(ticket, partial);
    SaveState();
 
    string side = isBuy ? "Buy" : "Sell";
-   SetStatus(side + " 已下单 " + DoubleToString(lots, VolumeDigits()) + " 手  SL " + DoubleToString(sl, _Digits)
+   string mode = g_partialEnable && !partial ? " TP1 全平" : "";
+   SetStatus(side + " " + TicketText(ticket) + mode + " 已下单 " + DoubleToString(lots, VolumeDigits()) + " 手  SL " + DoubleToString(sl, _Digits)
              + "  当前管理 " + IntegerToString(CountManagedPositions()) + " 笔");
    UpdatePanel();
    return true;
@@ -2084,6 +2719,8 @@ void AdoptExistingPositions()
    SyncLinesFromChart();
    int adopted = 0;
    int failed = 0;
+   ulong lastAdopted = 0;
+   ulong managedTicket = 0;
 
    for(int i = PositionsTotal() - 1; i >= 0; i--)
    {
@@ -2092,33 +2729,38 @@ void AdoptExistingPositions()
          continue;
       if(PositionGetString(POSITION_SYMBOL) != _Symbol)
          continue;
+      // 本 EA 自己开的单不用再接管。但如果挂单成交后没记下 TP1，点接管时把图表上的止盈补回去。
+      bool repairingManaged = false;
       if(IsManagedTicket(ticket))
-         continue;
+      {
+         if(TradeArmed(ticket))
+         {
+            managedTicket = ticket;
+            continue;
+         }
+         repairingManaged = true;
+      }
 
       ENUM_POSITION_TYPE ptype = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
       bool isBuy = (ptype == POSITION_TYPE_BUY);
       double sl = NormalizePrice(g_slPrice);
       double tp1 = NormalizePrice(g_tp1Price);
       double tp2 = NormalizePrice(g_tp2Price);
-      double brokerTP = g_partialEnable ? tp2 : tp1;
+      bool partial = UsePartialTP(PositionGetDouble(POSITION_VOLUME));
+      double brokerTP = partial ? tp2 : tp1;
       string stopReason = "";
 
-      if(!CheckStops(isBuy, sl, g_partialEnable ? 0.0 : brokerTP, stopReason))
+      if(tp1 <= 0.0 || !CheckStops(isBuy, sl, brokerTP, stopReason))
       {
          failed++;
-         SetStatus(stopReason);
+         SetStatus(tp1 <= 0.0 ? "请先设置有效的 TP1" : stopReason);
          continue;
       }
-      if(g_partialEnable && ((isBuy && tp1 <= BidPrice()) || (!isBuy && tp1 >= AskPrice())))
+      // 补记已经在管理中的单时，TP1 可能已经打到，不能再按“必须离开现价”拒绝。
+      if(!repairingManaged && partial && ((isBuy && tp1 <= BidPrice()) || (!isBuy && tp1 >= AskPrice())))
       {
          failed++;
          SetStatus(isBuy ? "做多时 TP1 必须高于现价" : "做空时 TP1 必须低于现价");
-         continue;
-      }
-      if(g_partialEnable && tp2 > 0.0 && !CheckStops(isBuy, sl, tp2, stopReason))
-      {
-         failed++;
-         SetStatus(stopReason);
          continue;
       }
 
@@ -2128,17 +2770,27 @@ void AdoptExistingPositions()
          continue;
       }
 
-      RememberTrade(ticket);
-      GlobalVariableSet(TicketKey(ticket, "TAKE"), 1.0);
+      RememberTrade(ticket, partial);
+      if(g_partialEnable && !partial)
+         Print("RiskManager: 持仓 ", TicketText(ticket), " 无法拆分，TP1 全平 ", brokerTP);
+      if(PositionGetInteger(POSITION_MAGIC) != (long)InpMagic)
+         GlobalVariableSet(TicketKey(ticket, "TAKE"), 1.0);
       adopted++;
+      lastAdopted = ticket;
    }
 
-   if(adopted > 0 && failed == 0)
+   if(adopted == 1 && failed == 0)
+      SetStatus("已接管持仓 " + TicketText(lastAdopted) + "，之后拖线会同步改止损止盈");
+   else if(adopted > 0 && failed == 0)
       SetStatus("已接管 " + IntegerToString(adopted) + " 笔持仓，之后拖线会同步改止损止盈");
    else if(adopted > 0)
       SetStatus("已接管 " + IntegerToString(adopted) + " 笔，另有 " + IntegerToString(failed) + " 笔因止损止盈方向不对未接管");
    else if(failed > 0)
       SetStatus("接管失败：请先把 SL / TP 线放到和持仓方向一致的位置");
+   else if(CountManagedPositions() == 1 && managedTicket > 0)
+      SetStatus("持仓 " + TicketText(managedTicket) + " 已在管理中，不用再接管");
+   else if(CountManagedPositions() > 0)
+      SetStatus("这张单已在管理中，不用再接管");
    else
       SetStatus("当前品种没有可接管的持仓");
 }
@@ -2155,40 +2807,67 @@ int CountManagedPositions()
    return count;
 }
 
-// 拖完线后，把新的 SL / TP 同步到已经接管或本 EA 开出的持仓。
-// 只有当前正好 1 笔管理中的持仓时才同步，避免多笔订单被同一条线一起改掉。
-void ApplyLinesToManagedPositions()
+// 只提交刚拖的一个字段。另一条服务器价格从持仓取，不从图表取。
+void ApplyLinesToManagedPositions(const string changedLine)
 {
-   if(CountManagedPositions() != 1)
+   bool moveSL = changedLine == Obj("SL");
+   bool moveTP1 = changedLine == Obj("TP1");
+   bool moveTP2 = changedLine == Obj("TP2");
+   if(!moveSL && !moveTP1 && !moveTP2)
       return;
-   SyncLinesFromChart();
-   for(int i = PositionsTotal() - 1; i >= 0; i--)
+
+   ulong ticket = g_entryTicket;
+   if(ticket == 0 || !IsManagedTicket(ticket) || !TradeArmed(ticket))
+      return;
+   bool partial = GlobalVariableGet(TicketKey(ticket, "PART")) > 0.5;
+   bool done = GlobalVariableGet(TicketKey(ticket, "DONE")) > 0.5;
+   if((moveTP2 && !partial) || (moveTP1 && done))
+      return;
+   if(!moveSL && partial && !done &&
+      PartialCloseLots(PositionGetDouble(POSITION_VOLUME), GlobalVariableGet(TicketKey(ticket, "PCT"))) <= 0.0)
    {
-      ulong ticket = PositionGetTicket(i);
-      if(!IsManagedTicket(ticket))
-         continue;
-
-      bool isBuy = ((ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY);
-      double sl = NormalizePrice(g_slPrice);
-      double brokerTP = g_partialEnable ? NormalizePrice(g_tp2Price) : NormalizePrice(g_tp1Price);
-      string reason = "";
-      if(!CheckStops(isBuy, sl, brokerTP, reason))
-         continue;
-      if(g_partialEnable && ((isBuy && g_tp1Price <= BidPrice()) || (!isBuy && g_tp1Price >= AskPrice())))
-         continue;
-
-      if(ModifySLTP(ticket, sl, brokerTP) && GlobalVariableCheck(TicketKey(ticket, "TP1")))
-      {
-         GlobalVariableSet(TicketKey(ticket, "TP1"), g_tp1Price);
-         GlobalVariableSet(TicketKey(ticket, "TP2"), g_tp2Price);
-      }
+      SetStatus(TicketText(ticket) + " 正在切换为 TP1 全平，未改止盈");
+      return;
    }
+
+   bool isBuy = (PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY);
+   double sl = moveSL ? NormalizePrice(g_slPrice) : PositionGetDouble(POSITION_SL);
+   double tp1 = moveTP1 ? NormalizePrice(g_tp1Price) : GlobalVariableGet(TicketKey(ticket, "TP1"));
+   double tp = moveTP2 ? NormalizePrice(g_tp2Price) : PositionGetDouble(POSITION_TP);
+   if(moveTP1 && !partial)
+      tp = tp1;
+   double open = PositionGetDouble(POSITION_PRICE_OPEN);
+   string reason = "";
+   if((moveSL && sl <= 0.0) || (moveTP2 && tp <= 0.0) || (moveTP1 && tp1 <= 0.0))
+      reason = "价格无效";
+   else if(moveTP1 && partial && (isBuy ? (tp1 <= open || tp1 <= BidPrice()) : (tp1 >= open || tp1 >= AskPrice())))
+      reason = "TP1 必须在开仓价和现价的盈利一侧";
+   else if(!moveSL && partial && !done && tp > 0.0 && (isBuy ? tp <= tp1 : tp >= tp1))
+      reason = "TP2 必须比 TP1 更远";
+   bool localOnly = moveTP1 && partial;
+   if(reason != "" || (!localOnly && !CheckStops(isBuy, sl, tp, reason)))
+   {
+      SetStatus(TicketText(ticket) + " 未同步：" + reason);
+      return;
+   }
+   if(!localOnly && !ModifySLTP(ticket, sl, tp))
+   {
+      SetStatus(TicketText(ticket) + " 修改失败，请核对持仓");
+      return;
+   }
+   if(moveTP1)
+      GlobalVariableSet(TicketKey(ticket, "TP1"), tp1);
+   if(moveTP2)
+      GlobalVariableSet(TicketKey(ticket, "TP2"), tp);
+   Print("RiskManager: ", TicketText(ticket), " 拖动 ", changedLine, " = ",
+         DoubleToString(moveSL ? sl : (moveTP1 ? tp1 : tp), _Digits), localOnly ? " (本地)" : " (服务器)");
 }
 
 // 平掉本 EA 自己开的，以及已经接管的当前品种持仓。
 void CloseManagedPositions()
 {
    int closed = 0;
+   ulong lastClosed = 0;
    for(int i = PositionsTotal() - 1; i >= 0; i--)
    {
       ulong ticket = PositionGetTicket(i);
@@ -2200,10 +2879,13 @@ void CloseManagedPositions()
       if(CloseVolume(ticket, volume))
       {
          closed++;
+         lastClosed = ticket;
          ForgetTrade(ticket);
       }
    }
-   if(closed > 0)
+   if(closed == 1)
+      SetStatus("已平掉持仓 " + TicketText(lastClosed));
+   else if(closed > 1)
       SetStatus("已平掉 " + IntegerToString(closed) + " 笔已管理持仓");
    else
       SetStatus("当前没有已接管或本 EA 开出的持仓");
@@ -2213,6 +2895,17 @@ void CloseManagedPositions()
 // 按当前价格重新放置 SL / TP 线。
 void ResetLines()
 {
+   RefreshEntryLock();
+   if(g_pending.ticket != 0)
+   {
+      SetStatus(TicketText(g_pending.ticket) + " 跟随挂单中，不能重置线");
+      return;
+   }
+   if(g_entryLocked)
+   {
+      SetStatus("持仓中不能重置线，请分别调整 SL / TP");
+      return;
+   }
    g_slPrice = 0.0;
    g_tp1Price = 0.0;
    g_tp2Price = 0.0;
@@ -2231,6 +2924,26 @@ void ResetLines()
 void PlacePendingAt2R()
 {
    SyncLinesFromChart();
+   if(g_pending.ticket != 0)
+   {
+      g_draftBesides = g_pending.ticket;
+      ZeroMemory(g_pending);
+      RestoreLevelDrag();
+      SetStatus("规划新单，拖线不改原挂单");
+      return;
+   }
+   if(g_draftBesides != 0)
+   {
+      g_draftBesides = 0;
+      RefreshPendingLines();
+      SetStatus("已退出新单规划");
+      return;
+   }
+   if(g_entryLocked)
+   {
+      SetStatus("持仓中，入场价已锁定");
+      return;
+   }
    double bid = BidPrice();
    double ask = AskPrice();
    double sl = NormalizePrice(g_slPrice);
@@ -2263,9 +2976,9 @@ void PlacePendingAt2R()
 void HandleClick(const string name)
 {
    if(name == Obj("RISK_DN"))
-      g_riskPercent = ClampRisk(g_riskPercent - 0.1);
+      g_riskPercent = ClampRisk(g_riskPercent - 0.01);
    else if(name == Obj("RISK_UP"))
-      g_riskPercent = ClampRisk(g_riskPercent + 0.1);
+      g_riskPercent = ClampRisk(g_riskPercent + 0.01);
    else if(name == Obj("PCT_DN"))
       g_tp1ClosePercent = ClampPercent(g_tp1ClosePercent - 10.0);
    else if(name == Obj("PCT_UP"))
@@ -2288,6 +3001,8 @@ void HandleClick(const string name)
       if(g_pendingExpiry > 4)
          g_pendingExpiry = 0;
    }
+   else if(name == Obj("CANCELTP"))
+      g_cancelIfTpHit = !g_cancelIfTpHit;
    else if(name == Obj("CLOSE"))
       CloseManagedPositions();
    else if(name == Obj("ADOPT"))
@@ -2322,6 +3037,10 @@ int OnInit()
    g_removing = false;
    g_objectsReady = false;
    g_dragging = 0;
+   g_entryLocked = false;
+   g_entryTicket = 0;
+   ZeroMemory(g_pending);
+   g_draftBesides = 0;
    g_leftWasDown = false;
    g_symbol = _Symbol;   // 先记住当前品种，后面保存/读取线的位置都按这个品种分开
    LoadState();
@@ -2333,14 +3052,15 @@ int OnInit()
    RememberChartScale();
    ChartSetInteger(0, CHART_FOREGROUND, false);       // 让线和面板显示在 K 线前面
 
-   // 先清掉上次留下的面板和线，再重新画，避免旧对象残留。
-   DeleteByPrefix();
+   // 换周期时旧面板还在，直接更新即可。启动时如果先整批删除，
+   // 迟到的删除事件会让 EA 误以为是用户手动删对象，从而自己卸载。
    g_panelReady = false;
    DrawTradeLines();
    CreatePanel();
    EventSetMillisecondTimer(200);                     // 即使暂时没有新报价，也每 0.2 秒刷新一次
    UpdatePanel();
-   SetStatus("就绪：" + _Symbol + "  只拖右侧色块来移动线");
+   SetStatus("v" + RM_VERSION + " 就绪：" + _Symbol + "  只拖右侧色块来移动线");
+   RecoverPendingFills();
    g_objectsReady = true;
    return INIT_SUCCEEDED;
 }
@@ -2351,6 +3071,7 @@ void OnDeinit(const int reason)
    g_removing = true;
    EventKillTimer();
    ChartSetInteger(0, CHART_MOUSE_SCROLL, g_mouseScroll);
+   RestoreLevelDrag();
    SaveState();
 
    // 换周期、改参数、重新编译时，马上还会重新加载，这时先留着画面。
@@ -2359,10 +3080,11 @@ void OnDeinit(const int reason)
       DeleteByPrefix();
 }
 
-// 每来一个新报价调用一次。这里负责盯 TP1，并刷新手数。
+// 每来一个新报价调用一次。这里负责盯 TP1、检查挂单是否该撤，并刷新手数。
 void OnTick()
 {
    ManageOpenTrades();
+   ManagePendingOrders();
    UpdatePanel();
 }
 
@@ -2370,6 +3092,7 @@ void OnTick()
 void OnTimer()
 {
    ManageOpenTrades();
+   ManagePendingOrders();
    UpdatePanel();
 }
 
@@ -2377,10 +3100,15 @@ void OnTimer()
 void OnChartEvent(const int id, const long &lparam, const double &dparam, const string &sparam)
 {
    // 在 Ctrl+B 对象列表里删除任意一块面板或线，就把整个 EA 卸掉。
+   // 换周期、换品种时，OnInit 会先删掉旧对象再重建。这些删除事件经常晚到，
+   // 如果对象已经重新画出来，就不能当成用户手动删除，否则 EA 会自己卸载，面板也会消失。
    if(id == CHARTEVENT_OBJECT_DELETE && StringFind(sparam, PREFIX) == 0)
    {
-      if(g_objectsReady && !g_removing)
-         RemoveUiAndExpert();
+      if(!g_objectsReady || g_removing)
+         return;
+      if(ObjectFind(0, sparam) >= 0)
+         return;
+      RemoveUiAndExpert();
       return;
    }
 
@@ -2388,21 +3116,19 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
    if(id == CHARTEVENT_OBJECT_CLICK)
       HandleClick(sparam);
 
-   // 兼容 MT5 自带的拖线方式：先选中线，再拖动。
+   // 图表属性修改不能提交交易。持仓时只接受右侧色块的明确拖动。
    if(id == CHARTEVENT_OBJECT_DRAG || id == CHARTEVENT_OBJECT_CHANGE)
    {
       if(sparam == Obj("SL") || sparam == Obj("TP1") || sparam == Obj("TP2") || sparam == Obj("ENTRY"))
       {
          SyncLinesFromChart();
-         if(sparam == Obj("SL"))
+         if(!g_entryLocked && g_pending.ticket == 0 && sparam == Obj("SL"))
          {
             AlignTargetsToSL();
             ApplyLinePrices();
          }
-         if(sparam != Obj("ENTRY") && g_dragging == 0)
-            ApplyLinesToManagedPositions();
-         SaveState();
          UpdatePanel();
+         SaveState();
       }
    }
 
@@ -2425,12 +3151,23 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
       bool leftDown = ((buttons & 1) == 1);
       bool leftJustPressed = (leftDown && !g_leftWasDown);
 
+      // 原生挂单线与插件色块可能在同一像素。仅在色块上方拦截原生拖动；
+      // 在横线其他位置仍由 MT5 处理，然后按服务器回执刷新图表。
+      if(!leftDown && g_dragging == 0 && !g_entryLocked && g_pending.ticket != 0)
+      {
+         if(!onPanel && HitTestHandle(mouseX, mouseY) != 0)
+            GuardLevelDrag();
+         else if(g_restoreLevelDrag)
+            RestoreLevelDrag();
+      }
+
       if(leftJustPressed && g_dragging == 0 && !MouseOnPanel(mouseX, mouseY))
       {
+         ulong displayed = g_pending.ticket;
          SyncLinesFromChart();
          UpdateDragHandles();
          int hit = HitTestHandle(mouseX, mouseY);
-         if(hit != 0)
+         if(hit != 0 && displayed == g_pending.ticket)
             BeginDrag(hit);
       }
 
@@ -2463,20 +3200,42 @@ void OnTradeTransaction(const MqlTradeTransaction &trans,
                         const MqlTradeRequest &request,
                         const MqlTradeResult &result)
 {
+   if(trans.type == TRADE_TRANSACTION_ORDER_UPDATE && trans.symbol == _Symbol &&
+      OrderSelect(trans.order) && OrderGetInteger(ORDER_MAGIC) == (long)InpMagic &&
+      OrderGetInteger(ORDER_STATE) == ORDER_STATE_PLACED)
+   {
+      SyncPendingTargets(trans.order, OrderGetDouble(ORDER_PRICE_OPEN), OrderGetDouble(ORDER_SL), OrderGetDouble(ORDER_TP));
+      if(g_dragging == 0)
+         UpdatePanel();
+      return;
+   }
    if(trans.type != TRADE_TRANSACTION_DEAL_ADD)
       return;
-   if(!HistoryDealSelect(trans.deal))
-      return;
-   if(HistoryDealGetInteger(trans.deal, DEAL_MAGIC) != (long)InpMagic)
+   if(trans.symbol == _Symbol)
+      RefreshEntryLock();
+   if(!SelectHistoryDeal(trans.deal))
       return;
    if(HistoryDealGetString(trans.deal, DEAL_SYMBOL) != _Symbol)
       return;
    if((ENUM_DEAL_ENTRY)HistoryDealGetInteger(trans.deal, DEAL_ENTRY) != DEAL_ENTRY_IN)
       return;
 
-   ulong position = (ulong)HistoryDealGetInteger(trans.deal, DEAL_POSITION_ID);
+   ulong ident = (ulong)HistoryDealGetInteger(trans.deal, DEAL_POSITION_ID);
    ulong order = (ulong)HistoryDealGetInteger(trans.deal, DEAL_ORDER);
-   if(GlobalVariableCheck(TicketKey(position, "TP1")))
+   ulong ticket = PositionTicketByIdentifier(ident);
+   if(ticket == 0)
+      ticket = ident;
+   if(ticket == 0 || !PositionSelectByTicket(ticket))
       return;
-   CopyPendingToPosition(order, position);
+   if(PositionGetInteger(POSITION_MAGIC) != (long)InpMagic
+      && HistoryDealGetInteger(trans.deal, DEAL_MAGIC) != (long)InpMagic)
+      return;
+   if(GlobalVariableCheck(TicketKey(ticket, "TP1")))
+      return;
+
+   CopyPendingToPosition(order, ticket);
+   if(!GlobalVariableCheck(TicketKey(ticket, "TP1")))
+      CopyPendingToPosition(ident, ticket);
+   if(!TradeArmed(ticket))
+      SetAlertStatus("危险：持仓 " + TicketText(ticket) + " 成交后未接上止盈记录");
 }
