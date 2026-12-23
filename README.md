@@ -14,20 +14,16 @@
 
 ## 安装
 
-本机已经放好一份到 MT5 专家目录：
+在 MT5 点「文件 → 打开数据文件夹」，进入 `MQL5\Experts\RiskManager\`（没有就新建）。选择一种安装方式：
 
-`MQL5\Experts\RiskManager\RiskManager.mq5`
+- **只运行**：复制 `RiskManager.ex5` 即可。模块已经编进这个文件，不需要逐个安装。
+- **自己编译**：从 v1.40 起，请一起复制 `RiskManager.mq5` 和 `Core\`、`Trading\`、`UI\` 三个目录，保留相对路径。按 F4 打开 MetaEditor，打开主文件 `RiskManager.mq5`，按 F7 编译。不要单独编译 `.mqh`。
 
-如果导航器里还看不到：
-
-1. 打开 MT5
-2. 按 F4 打开 MetaEditor
-3. 打开 `RiskManager.mq5`
-4. 按 F7 编译，确认是 0 errors
-5. 回到 MT5，在导航器的「智能交易系统」上右键，选刷新
-6. 把 `RiskManager` 拖到要交易的图表上
+回到 MT5，在导航器的「智能交易系统」上右键刷新，把 `RiskManager` 拖到图表，核对面板版本号。升级前请先确认没有依赖旧 EA 持续监控的订单。
 
 加载时请勾选「允许算法交易」。工具栏上的 Algo Trading 也要打开。
+
+想看懂或修改代码，从 [代码导读与测试方法](ARCHITECTURE.md) 开始。
 
 ## 删掉 EA 后画面还在
 
