@@ -2,7 +2,15 @@
 #ifndef RM_TRADING_RISKCALCULATOR_MQH
 #define RM_TRADING_RISKCALCULATOR_MQH
 
-// 把风险限制在设定下限到 5% 之间，并按 0.01% 一档对齐。
+// 步长是百分点，和风险百分比共用两位小数的显示精度。
+double RiskStep()
+{
+   if(!MathIsValidNumber(InpRiskStep) || InpRiskStep <= 0.0)
+      return 0.01;
+   return MathMax(0.01, NormalizeDouble(InpRiskStep, 2));
+}
+
+// 限制在用户设置的范围内，输入步长只影响按钮和滚轮，不重算已保存的值。
 double ClampRisk(const double value)
 {
    double v = MathRound(value * 100.0) / 100.0;

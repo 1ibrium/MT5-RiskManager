@@ -13,11 +13,38 @@ ENUM_ORDER_TYPE_FILLING DetectFilling()
    return ORDER_FILLING_RETURN;
 }
 
+// 仅在服务器明确拒绝当前成交模式时换一种。超时、已受理或已有单号都不能重发。
+bool SendDeal(MqlTradeRequest &req, MqlTradeResult &res, const double expectedVolume = 0.0)
+{
+   ENUM_ORDER_TYPE_FILLING first = req.type_filling;
+   ENUM_ORDER_TYPE_FILLING fills[4] = {first, ORDER_FILLING_FOK, ORDER_FILLING_IOC, ORDER_FILLING_RETURN};
+   for(int i = 0; i < 4; i++)
+   {
+      if(i > 0 && fills[i] == first)
+         continue;
+      ZeroMemory(res);
+      req.type_filling = fills[i];
+      if(req.position != 0 && (!PositionSelectByTicket(req.position) ||
+         PositionGetDouble(POSITION_VOLUME) != expectedVolume ||
+         (PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY) != (req.type == ORDER_TYPE_SELL)))
+      {
+         res.retcode = TRADE_RETCODE_INVALID_VOLUME;
+         return false;
+      }
+      bool sent = req.position == 0 ? OrderSend(req, res) : SendCloseLogged(req, res);
+      if(res.retcode == TRADE_RETCODE_INVALID_FILL && res.order == 0 && res.deal == 0)
+         continue;
+      return sent && (res.retcode == TRADE_RETCODE_DONE || res.retcode == TRADE_RETCODE_DONE_PARTIAL ||
+                      res.retcode == TRADE_RETCODE_PLACED);
+   }
+   return false;
+}
+
 // 发送一张市价单。Buy 用 Ask，Sell 用 Bid。
-bool SendMarket(const bool isBuy, const double volume, const double sl, const double tp, const string comment)
+bool SendMarket(const bool isBuy, const double volume, const double sl, const double tp, const string comment,
+                MqlTradeResult &res)
 {
    MqlTradeRequest req;   // 请求：告诉服务器我要做什么
-   MqlTradeResult  res;   // 结果：服务器做完后告诉我成功还是失败
    ZeroMemory(req);
    ZeroMemory(res);
 
@@ -33,27 +60,9 @@ bool SendMarket(const bool isBuy, const double volume, const double sl, const do
    req.comment      = comment;
    req.type_filling = DetectFilling();
 
-   if(!OrderSend(req, res))
+   if(!SendDeal(req, res))
    {
-      // 如果失败原因是成交模式不对，就换另外两种模式再试。
-      if(res.retcode == TRADE_RETCODE_INVALID_FILL)
-      {
-         ENUM_ORDER_TYPE_FILLING fills[3] = {ORDER_FILLING_FOK, ORDER_FILLING_IOC, ORDER_FILLING_RETURN};
-         for(int i = 0; i < 3; i++)
-         {
-            req.type_filling = fills[i];
-            ZeroMemory(res);
-            if(OrderSend(req, res) && (res.retcode == TRADE_RETCODE_DONE || res.retcode == TRADE_RETCODE_DONE_PARTIAL || res.retcode == TRADE_RETCODE_PLACED))
-               return true;
-         }
-      }
-      SetStatus("下单失败: " + IntegerToString((int)res.retcode) + " " + res.comment);
-      return false;
-   }
-
-   if(res.retcode != TRADE_RETCODE_DONE && res.retcode != TRADE_RETCODE_DONE_PARTIAL && res.retcode != TRADE_RETCODE_PLACED)
-   {
-      SetStatus("下单被拒绝: " + IntegerToString((int)res.retcode) + " " + res.comment);
+      SetStatus("下单未确认，请核对: " + IntegerToString((int)res.retcode) + " " + res.comment);
       return false;
    }
    return true;
@@ -76,7 +85,7 @@ bool SendPending(const ENUM_ORDER_TYPE type, const double volume, const double p
    req.tp           = tp;
    req.deviation    = InpSlippage;
    string expiryReason = "";
-   if(!BuildPendingExpiry(req.type_time, req.expiration, expiryReason))
+   if(!BuildPendingExpiry(g_pendingExpiry, req.type_time, req.expiration, expiryReason))
    {
       SetStatus(expiryReason);
       return false;
@@ -89,13 +98,17 @@ bool SendPending(const ENUM_ORDER_TYPE type, const double volume, const double p
       SetStatus("挂单失败: " + IntegerToString((int)res.retcode) + " " + res.comment);
       return false;
    }
-   orderTicket = res.order;
+   orderTicket = ReceiptOrder(res);
    if(orderTicket == 0)
-      orderTicket = FindNewestPendingTicket();
+   {
+      SetAlertStatus("挂单请求已受理但单号未确认，请核对，勿重复下单");
+      return false;
+   }
    return true;
 }
 
-// 仅提交原挂单的价格修改，沿用到期时间和类型。返回 true 代表请求已接受，不等于回读已一致。
+// 提交原挂单的价格或到期时间。调用方必须填好入场、SL、TP、手数对应的类型和时间。
+// 返回 true 代表请求已接受，不等于回读已一致。
 bool SendPendingChange(const PendingView &p, const string tag)
 {
    MqlTradeRequest req = {};
@@ -155,24 +168,24 @@ bool SendCloseLogged(MqlTradeRequest &req, MqlTradeResult &res)
 
 // 平掉指定持仓的一部分或全部手数。
 // 平多用 Sell，平空用 Buy。req.position 填持仓号，MT5 才知道平的是哪一张单。
-bool CloseVolume(const ulong ticket, double volume)
+// 返回 true 仅说明请求受理。是否完成减仓需检查这张平仓订单的成交和实际余量。
+bool CloseVolume(const ulong ticket, const double volume, const double expectedVolume, MqlTradeResult &res)
 {
-   if(!PositionSelectByTicket(ticket))
+   ZeroMemory(res);
+   if(!PositionSelectByTicket(ticket) || PositionGetString(POSITION_SYMBOL) != _Symbol)
       return false;
 
    string symbol = PositionGetString(POSITION_SYMBOL);
    double posVol = PositionGetDouble(POSITION_VOLUME);
    ENUM_POSITION_TYPE ptype = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
-   volume = NormalizeVolumeDown(volume);
-   if(volume <= 0.0)
+   if(posVol != expectedVolume || volume <= 0.0 || volume > posVol || NormalizeVolumeDown(volume) != volume)
+   {
+      res.retcode = TRADE_RETCODE_INVALID_VOLUME;
       return false;
-   if(volume > posVol)
-      volume = posVol;
+   }
 
    MqlTradeRequest req;
-   MqlTradeResult  res;
    ZeroMemory(req);
-   ZeroMemory(res);
    req.action       = TRADE_ACTION_DEAL;
    req.position     = ticket;
    req.symbol       = symbol;
@@ -191,23 +204,7 @@ bool CloseVolume(const ulong ticket, double volume)
       req.price = SymbolInfoDouble(symbol, SYMBOL_ASK);
    }
 
-   if(!SendCloseLogged(req, res) || (res.retcode != TRADE_RETCODE_DONE && res.retcode != TRADE_RETCODE_DONE_PARTIAL))
-   {
-      if(res.retcode == TRADE_RETCODE_INVALID_FILL)
-      {
-         ENUM_ORDER_TYPE_FILLING fills[3] = {ORDER_FILLING_FOK, ORDER_FILLING_IOC, ORDER_FILLING_RETURN};
-         for(int i = 0; i < 3; i++)
-         {
-            req.type_filling = fills[i];
-            ZeroMemory(res);
-            if(SendCloseLogged(req, res) && (res.retcode == TRADE_RETCODE_DONE || res.retcode == TRADE_RETCODE_DONE_PARTIAL))
-               return true;
-         }
-      }
-      Print("RiskManager: 平仓失败 ticket=", ticket, " ret=", res.retcode, " ", res.comment);
-      return false;
-   }
-   return true;
+   return SendDeal(req, res, expectedVolume);
 }
 
 // 修改已有持仓的止损和止盈。TP1 之后推保本时会用到。

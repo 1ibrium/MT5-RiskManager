@@ -124,4 +124,123 @@ void ApplyPendingDrag(const TradeLineId line)
       SetStatus(tag + " 已请求改单，请核对成交与挂单");
 }
 
+bool SamePendingPrices(const PendingView &a, const PendingView &b)
+{
+   return a.ticket == b.ticket && a.type == b.type && a.entry == b.entry && a.sl == b.sl &&
+          a.tp == b.tp && a.tp1 == b.tp1 && a.volume == b.volume && a.partial == b.partial;
+}
+
+bool PendingExpiryMatches(const PendingView &view, const ENUM_ORDER_TYPE_TIME typeTime, const datetime expiration)
+{
+   if(view.timeType != typeTime)
+      return false;
+   if(typeTime != ORDER_TIME_SPECIFIED)
+      return true;
+   long delta = (long)view.expiry - (long)expiration;
+   if(delta < 0)
+      delta = -delta;
+   return delta <= 60;
+}
+
+// 只改绑定挂单的到期时间，从现在重新计时。入场、手数、止损和止盈必须保持原样。
+bool ApplyPendingExpiry()
+{
+   PendingView original;
+   string tag = TicketText(g_pending.ticket);
+   if(g_pending.ticket == 0 || HasAnySymbolPosition() || !ReadSinglePending(original) || !SamePending(original, g_pending))
+   {
+      SetStatus(tag + " 挂单已变化，有效时间未修改");
+      return false;
+   }
+
+   uint now = GetTickCount();
+   if(g_lastTradeMs != 0 && (now - g_lastTradeMs) < 800)
+   {
+      SetStatus(tag + " 操作过快，有效时间未修改");
+      return false;
+   }
+
+   ENUM_ORDER_TYPE_TIME typeTime = ORDER_TIME_GTC;
+   datetime expiration = 0;
+   string reason = "";
+   if(!BuildPendingExpiry(g_pendingExpiry, typeTime, expiration, reason) || !TerminalAllowsTrade(reason))
+   {
+      SetStatus(tag + " 有效时间未修改：" + reason);
+      return false;
+   }
+   if(PendingExpiryMatches(original, typeTime, expiration) && typeTime != ORDER_TIME_SPECIFIED)
+      return true;
+
+   PendingView request = original;
+   request.timeType = typeTime;
+   request.expiry = expiration;
+   g_lastTradeMs = GetTickCount();
+   if(!SendPendingChange(request, tag))
+      return false;
+
+   PendingView confirmed;
+   if(ReadSinglePending(confirmed) && SamePendingPrices(confirmed, original) &&
+      PendingExpiryMatches(confirmed, typeTime, expiration))
+   {
+      string detail = PendingExpiryName(g_pendingExpiry);
+      if(confirmed.timeType == ORDER_TIME_SPECIFIED || (confirmed.timeType == ORDER_TIME_DAY && confirmed.expiry > TimeCurrent()))
+         detail += " 剩余 " + RemainClockText(confirmed.expiry);
+      SetStatus(tag + " 有效时间已改为 " + detail);
+      return true;
+   }
+
+   // 服务器已接受但回读不一致时，尽量把原来的到期设置写回去。
+   if(SendPendingChange(original, tag))
+      SetAlertStatus(tag + " 有效时间回读不一致，已尝试恢复原设置，请核对");
+   else
+      SetAlertStatus(tag + " 有效时间回读不一致，恢复原设置也失败，请核对");
+   return false;
+}
+
+void ShiftPendingExpiry(const int delta, const bool wrap)
+{
+   int next = g_pendingExpiry + delta;
+   if(wrap)
+   {
+      if(next > 4)
+         next = 0;
+      if(next < 0)
+         next = 4;
+   }
+   else
+   {
+      if(next > 4)
+         next = 4;
+      if(next < 0)
+         next = 0;
+   }
+   g_pendingExpiry = next;
+}
+
+// 未挂单只改新单默认值。已绑定挂单时同时改服务器到期时间；失败则恢复面板选项。
+void ChangePendingExpiry(const int delta, const bool wrap)
+{
+   if(g_dragging != RM_LINE_NONE)
+      return;
+   RefreshEntryLock();
+   RefreshPendingLines();
+   if(g_pending.ticket != g_displayedExpiryTicket)
+   {
+      SetStatus("挂单状态已变化，有效时间未修改，请核对后重试");
+      return;
+   }
+
+   int previous = g_pendingExpiry;
+   ShiftPendingExpiry(delta, wrap);
+   if(g_pendingExpiry == previous)
+      return;
+   if(g_pending.ticket == 0)
+   {
+      SetStatus("新单有效时间: " + PendingExpiryText());
+      return;
+   }
+   if(!ApplyPendingExpiry())
+      g_pendingExpiry = previous;
+}
+
 #endif // RM_TRADING_PENDINGEDITS_MQH

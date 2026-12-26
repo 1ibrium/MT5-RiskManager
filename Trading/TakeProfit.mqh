@@ -20,9 +20,7 @@ void UseFullTP1(const ulong ticket, const double tp1, const bool hit)
       GlobalVariableSet(retryKey, hit ? -now : now);
       if(hit)
       {
-         if(!CloseVolume(ticket, PositionGetDouble(POSITION_VOLUME)))
-            SetAlertStatus(TicketText(ticket) + " TP1 全平请求失败，请核对持仓");
-         else
+         if(SubmitTP1Exit(ticket, PositionGetDouble(POSITION_VOLUME), 0.0, false))
             SetStatus(TicketText(ticket) + " 无法拆分，已请求 TP1 全平");
          return;
       }
@@ -44,7 +42,6 @@ void UseFullTP1(const ulong ticket, const double tp1, const bool hit)
 // 部分止盈管理。日志只观察判断过程，不改变触发价、平仓量或重试规则。
 void ManageOpenTrades(const string source = "tick")
 {
-   RecoverPendingFills();
    string warning = "";
    for(int n = 0; n < ArraySize(g_tp1Traces); n++)
       g_tp1Traces[n].seen = false;
@@ -56,13 +53,18 @@ void ManageOpenTrades(const string source = "tick")
          continue;
       if(!IsManagedTicket(ticket))
          continue;
-      if(!TradeArmed(ticket))
+      if(!TradeArmed(ticket) && !RecoverTrade(ticket))
       {
          TraceTP1(ticket, source, "记录不完整", 0, 0, 0, 0);
          warning = TicketText(ticket) + " 止盈记录不完整，请核对";
          continue;
       }
 
+      // 同一终端的另一张图表可能刚刚减仓。先拿锁，再重新选中并读取 DONE、余量。
+      // 离开本轮作用域时 TradeGuard 自动释放，包括 continue 和失败返回。
+      TradeGuard guard;
+      if(!guard.Acquire(ticket) || !IsManagedTicket(ticket) || !TradeArmed(ticket))
+         continue;
       bool partial = (GlobalVariableGet(TicketKey(ticket, "PART")) > 0.5);
       bool done    = (GlobalVariableGet(TicketKey(ticket, "DONE")) > 0.5);
       if(!partial || done)
@@ -72,8 +74,15 @@ void ManageOpenTrades(const string source = "tick")
       }
 
       double tp1 = NormalizePrice(GlobalVariableGet(TicketKey(ticket, "TP1")));
+      if(ExitPending(ticket))
+      {
+         TraceTP1(ticket, source, "核对成交", tp1, BidPrice(), AskPrice(), 0);
+         ReconcileTP1Exit(ticket);
+         continue;
+      }
+      if(GlobalVariableGet(TicketKey(ticket, "XCOOL")) > (double)TimeLocal())
+         continue;
       double pct = GlobalVariableGet(TicketKey(ticket, "PCT"));
-      bool moveBE = (GlobalVariableGet(TicketKey(ticket, "BE")) > 0.5);
       ENUM_POSITION_TYPE ptype = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
       double bid = BidPrice();
       double ask = AskPrice();
@@ -112,18 +121,9 @@ void ManageOpenTrades(const string source = "tick")
       if(!hit)
          continue;
 
-      if(!CloseVolume(ticket, closeVol))
-      {
-         SetStatus("持仓 " + TicketText(ticket) + " TP1 部分平仓失败，稍后重试");
-         continue;
-      }
-
-      // 先记下减仓已执行。即便推保本失败，也不能在下次报价时重复减仓。
-      GlobalVariableSet(TicketKey(ticket, "DONE"), 1.0);
-
-      MoveStopToBreakEven(ticket, ptype, moveBE);
-
-      SetStatus("持仓 " + TicketText(ticket) + " TP1 已部分止盈 " + DoubleToString(closeVol, VolumeDigits()) + " 手");
+      double target = NormalizeDouble(volume - closeVol, VolumeDigits());
+      if(SubmitTP1Exit(ticket, volume, target, false))
+         ReconcileTP1Exit(ticket);
    }
    for(int n = ArraySize(g_tp1Traces) - 1; n >= 0; n--)
       if(!g_tp1Traces[n].seen)

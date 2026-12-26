@@ -41,6 +41,48 @@ void UpdateStopCash(const double bid, const double ask, const double buyLots, co
    SetLabel(Obj("V_SLCASH"), amount, StringFind(amount, "+") == 0 ? clrLimeGreen : clrWhite);
 }
 
+// 挂单按入场价和实际/计划手数估算止损盈亏，不和市价单混用。
+void UpdatePendingStopCash()
+{
+   string label = "挂单止损盈亏";
+   string amount = "--";
+   if(!g_entryLocked && g_pending.ticket != 0)
+   {
+      bool preview = g_dragMoved && (g_dragging == RM_LINE_SL || g_dragging == RM_LINE_ENTRY);
+      if(preview)
+         label = "挂单止损预览";
+      bool buy = g_pending.type == ORDER_TYPE_BUY_LIMIT || g_pending.type == ORDER_TYPE_BUY_STOP;
+      double entry = preview && g_dragging == RM_LINE_ENTRY ? g_entryPrice : g_pending.entry;
+      double sl = preview && g_dragging == RM_LINE_SL ? g_slPrice : g_pending.sl;
+      if(sl <= 0.0 || (buy ? sl < entry : sl > entry))
+         amount = StopCashText(buy, g_pending.volume, entry, sl, 0.0);
+   }
+   else if(!g_entryLocked)
+   {
+      ENUM_ORDER_TYPE pendingType = ORDER_TYPE_BUY;
+      string pendingName = "";
+      if(DetectPending(pendingType, pendingName))
+      {
+         bool buy = (pendingType == ORDER_TYPE_BUY_LIMIT || pendingType == ORDER_TYPE_BUY_STOP);
+         double lots = CalcLots(buy ? ORDER_TYPE_BUY : ORDER_TYPE_SELL, g_entryPrice, g_slPrice);
+         amount = StopCashText(buy, lots, g_entryPrice, g_slPrice, 0.0);
+      }
+   }
+   SetLabel(Obj("L_PENDCASH"), label);
+   SetLabel(Obj("V_PENDCASH"), amount, StringFind(amount, "+") == 0 ? clrLimeGreen : clrWhite);
+}
+
+void UpdateExpiryButton()
+{
+   g_displayedExpiryTicket = g_pending.ticket;
+   string text = "有效时间: " + BoundExpiryText();
+   string tip = "设置下一张挂单的有效时间";
+   if(g_pending.ticket != 0)
+      tip = TicketText(g_pending.ticket) + " 点击后从现在重新计时，不改入场、手数、止损和止盈";
+   ObjectSetString(0, Obj("EXPIRY"), OBJPROP_TEXT, text);
+   ObjectSetString(0, Obj("EXPIRY"), OBJPROP_TOOLTIP, tip);
+}
+
 void UpdateBreakEvenButton()
 {
    g_displayedBEKey = BoundBreakEvenKey();
@@ -137,6 +179,7 @@ void UpdatePanel()
       pendingRrText = "空  " + (pendingRr1 > 0.0 ? DoubleToString(pendingRr1, 2) : "--") + " / " + (pendingRr2 > 0.0 ? DoubleToString(pendingRr2, 2) : "--");
    }
    SetLabel(Obj("V_PENDRR"), pendingRrText);
+   UpdatePendingStopCash();
 
    string tp1Text = "TP1  市" + (marketRr1 > 0.0 ? DoubleToString(marketRr1, 2) + "R" : "--");
    string tp2Text = "TP2  市" + (marketRr2 > 0.0 ? DoubleToString(marketRr2, 2) + "R" : "--");
@@ -184,7 +227,9 @@ void UpdatePanel()
       string binding = TicketText(g_pending.ticket) + "  " + DoubleToString(g_pending.volume, VolumeDigits()) + " 手";
       ObjectSetString(0, Obj("PENDING"), OBJPROP_TEXT, g_panelCollapsed ? "改单中" : "拖线改单  " + binding);
       ObjectSetInteger(0, Obj("PENDING"), OBJPROP_BGCOLOR, C'36,64,96');
-      UpdatePriceLabel("ENTRYLBL", g_entryPrice, "挂单 " + binding + (g_pending.partial ? " 分批" : " TP1全平"), clrBlack);
+      bool pendingBuy = g_pending.type == ORDER_TYPE_BUY_LIMIT || g_pending.type == ORDER_TYPE_BUY_STOP;
+      string pendingCash = StopCashText(pendingBuy, g_pending.volume, g_pending.entry, g_pending.sl, 0.0);
+      UpdatePriceLabel("ENTRYLBL", g_entryPrice, "挂单 " + binding + (g_pending.partial ? " 分批" : " TP1全平") + "  SL " + pendingCash, clrBlack);
    }
    else if(DetectPending(pendingType, pendingName))
    {
@@ -203,7 +248,7 @@ void UpdatePanel()
       UpdatePriceLabel("ENTRYLBL", g_entryPrice > 0.0 ? g_entryPrice : bid, "入场  拖离现价后挂单", clrBlack);
    }
    ShowPanelObject("ENTRYLBL", !g_entryLocked || g_entryTicket != 0);
-   ObjectSetString(0, Obj("EXPIRY"), OBJPROP_TEXT, "有效时间: " + PendingExpiryText());
+   UpdateExpiryButton();
    ObjectSetString(0, Obj("CANCELTP"), OBJPROP_TEXT, g_cancelIfTpHit ? "止盈先到撤单: 开" : "止盈先到撤单: 关");
    ObjectSetInteger(0, Obj("CANCELTP"), OBJPROP_BGCOLOR, g_cancelIfTpHit ? C'24,96,72' : C'40,48,64');
 

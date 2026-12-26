@@ -68,12 +68,28 @@ bool PlaceOrder(const bool isBuy)
    }
 
    g_lastTradeMs = GetTickCount();
-   if(!SendMarket(isBuy, lots, sl, brokerTP, InpComment))
+   MqlTradeResult result = {};
+   if(!SendMarket(isBuy, lots, sl, brokerTP, InpComment, result))
       return false;
 
-   ulong ticket = FindNewestManagedTicket();
-   RememberTrade(ticket, partial);
+   ulong order = ReceiptOrder(result);
+   if(order == 0)
+   {
+      SetAlertStatus("市价单已受理但单号未确认，请核对，勿重复下单");
+      return true;
+   }
+   if(!RememberPendingOrder(order, partial, true))
+      return true;
+   ulong ident = EntryIdentifier(order, result.deal);
+   ulong ticket = PositionTicketByIdentifier(ident);
+   if(ticket != 0)
+      CopyPendingToPosition(order, ticket, ident);
    SaveState();
+   if(ticket == 0 || !TradeArmed(ticket))
+   {
+      SetStatus("市价单 " + TicketText(order) + " 已受理，等待持仓绑定");
+      return true;
+   }
 
    string side = isBuy ? "Buy" : "Sell";
    string mode = g_partialEnable && !partial ? " TP1 全平" : "";
@@ -106,6 +122,9 @@ void AdoptExistingPositions()
       if(ticket == 0 || !PositionSelectByTicket(ticket))
          continue;
       if(PositionGetString(POSITION_SYMBOL) != _Symbol)
+         continue;
+      TradeGuard guard;
+      if(!guard.Acquire(ticket) || !PositionSelectByTicket(ticket) || ExitPending(ticket))
          continue;
       // 本 EA 自己开的单不用再接管。但如果挂单成交后没记下 TP1，点接管时把图表上的止盈补回去。
       bool repairingManaged = false;
@@ -183,8 +202,14 @@ void ApplyLinesToManagedPositions(const string changedLine)
       return;
 
    ulong ticket = g_entryTicket;
-   if(ticket == 0 || !IsManagedTicket(ticket) || !TradeArmed(ticket))
+   TradeGuard guard;
+   if(!guard.Acquire(ticket) || !IsManagedTicket(ticket) || !TradeArmed(ticket))
       return;
+   if(ExitPending(ticket) && !moveSL)
+   {
+      SetStatus(TicketText(ticket) + " 减仓核对中，不修改止盈");
+      return;
+   }
    bool partial = GlobalVariableGet(TicketKey(ticket, "PART")) > 0.5;
    bool done = GlobalVariableGet(TicketKey(ticket, "DONE")) > 0.5;
    if((moveTP2 && !partial) || (moveTP1 && done))
@@ -233,6 +258,7 @@ void ApplyLinesToManagedPositions(const string changedLine)
 void CloseManagedPositions()
 {
    int closed = 0;
+   int unresolved = 0;
    ulong lastClosed = 0;
    for(int i = PositionsTotal() - 1; i >= 0; i--)
    {
@@ -241,15 +267,30 @@ void CloseManagedPositions()
          continue;
       if(!IsManagedTicket(ticket))
          continue;
+      TradeGuard guard;
+      if(!guard.Acquire(ticket) || ExitPending(ticket) || !IsManagedTicket(ticket))
+      {
+         unresolved++;
+         continue;
+      }
       double volume = PositionGetDouble(POSITION_VOLUME);
-      if(CloseVolume(ticket, volume))
+      MqlTradeResult result = {};
+      if(CloseVolume(ticket, volume, volume, result) && result.retcode == TRADE_RETCODE_DONE &&
+         result.volume == volume && !PositionSelectByTicket(ticket))
       {
          closed++;
          lastClosed = ticket;
          ForgetTrade(ticket);
       }
+      else
+      {
+         unresolved++;
+         Print("RiskManager: ", TicketText(ticket), " 未确认全平，保留原执行记录，请核对");
+      }
    }
-   if(closed == 1)
+   if(unresolved > 0)
+      SetAlertStatus(IntegerToString(unresolved) + " 笔未确认全平，请核对交易窗口");
+   else if(closed == 1)
       SetStatus("已平掉持仓 " + TicketText(lastClosed));
    else if(closed > 1)
       SetStatus("已平掉 " + IntegerToString(closed) + " 笔已管理持仓");

@@ -10,7 +10,7 @@
 #define PANEL_X         12     // 面板左边距
 #define PANEL_Y         28     // 面板上边距
 #define PANEL_W         268    // 面板宽度
-#define PANEL_H         526    // 面板高度
+#define PANEL_H         546    // 面板高度
 #define ROW_H           20     // 面板里每一行文字的高度
 
 // 给对象名加上统一前缀。例如 Obj("SL") 得到 "RM_SL"。

@@ -2,26 +2,61 @@
 #ifndef RM_TRADING_PENDINGMANAGER_MQH
 #define RM_TRADING_PENDINGMANAGER_MQH
 
-string PendingExpiryText()
+string PendingExpiryName(const int mode)
 {
-   if(g_pendingExpiry == 1)
+   if(mode == 1)
       return "15分钟";
-   if(g_pendingExpiry == 2)
+   if(mode == 2)
       return "1小时";
-   if(g_pendingExpiry == 3)
+   if(mode == 3)
       return "4小时";
-   if(g_pendingExpiry == 4)
+   if(mode == 4)
       return "当天";
    return "一直有效";
 }
 
-bool BuildPendingExpiry(ENUM_ORDER_TYPE_TIME &typeTime, datetime &expiration, string &reason)
+string PendingExpiryText()
+{
+   return PendingExpiryName(g_pendingExpiry);
+}
+
+string RemainClockText(const datetime expiry)
+{
+   datetime now = TimeCurrent();
+   if(expiry <= now)
+      return "已到期";
+   int sec = (int)(expiry - now);
+   int hours = sec / 3600;
+   int minutes = (sec % 3600) / 60;
+   int seconds = sec % 60;
+   return StringFormat("%02d:%02d:%02d", hours, minutes, seconds);
+}
+
+// 未绑定时显示新单默认值；绑定后显示这张单在服务器上的实际到期状态。
+string BoundExpiryText()
+{
+   if(g_pending.ticket == 0)
+      return PendingExpiryText();
+   if(g_pending.timeType == ORDER_TIME_GTC)
+      return "一直有效";
+   if(g_pending.timeType == ORDER_TIME_DAY)
+   {
+      if(g_pending.expiry > TimeCurrent())
+         return "当天 " + RemainClockText(g_pending.expiry);
+      return "当天";
+   }
+   if(g_pending.expiry > 0)
+      return "剩余 " + RemainClockText(g_pending.expiry);
+   return "指定时间";
+}
+
+bool BuildPendingExpiry(const int expiryMode, ENUM_ORDER_TYPE_TIME &typeTime, datetime &expiration, string &reason)
 {
    typeTime = ORDER_TIME_GTC;
    expiration = 0;
    int mode = (int)SymbolInfoInteger(_Symbol, SYMBOL_EXPIRATION_MODE);
 
-   if(g_pendingExpiry == 0)
+   if(expiryMode == 0)
    {
       if((mode & SYMBOL_EXPIRATION_GTC) == 0 && mode != 0)
       {
@@ -31,7 +66,7 @@ bool BuildPendingExpiry(ENUM_ORDER_TYPE_TIME &typeTime, datetime &expiration, st
       return true;
    }
 
-   if(g_pendingExpiry == 4)
+   if(expiryMode == 4)
    {
       if((mode & SYMBOL_EXPIRATION_DAY) == 0)
       {
@@ -49,9 +84,9 @@ bool BuildPendingExpiry(ENUM_ORDER_TYPE_TIME &typeTime, datetime &expiration, st
    }
 
    int minutes = 15;
-   if(g_pendingExpiry == 2)
+   if(expiryMode == 2)
       minutes = 60;
-   else if(g_pendingExpiry == 3)
+   else if(expiryMode == 3)
       minutes = 240;
 
    typeTime = ORDER_TIME_SPECIFIED;
@@ -141,7 +176,8 @@ void PlacePending()
    if(!SendPending(type, lots, entry, sl, brokerTP, orderTicket))
       return;
 
-   RememberPendingOrder(orderTicket, partial);
+   if(!RememberPendingOrder(orderTicket, partial))
+      return;
    g_draftBesides = 0;
    SaveState();
    string mode = g_partialEnable && !partial ? " TP1 全平" : "";

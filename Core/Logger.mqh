@@ -79,6 +79,9 @@ void TraceTP1(const ulong ticket, const string source, const string state, const
    bool changed = state != g_tp1Traces[i].state || target != g_tp1Traces[i].target;
    if(!changed && (state != "等待" || (gap < 1000 && now - g_tp1Traces[i].lastLog < 60000)))
       return;
+   // 日志可能在历史查询或切换持仓后调用，不借用调用者上一次选中的持仓。
+   if(!PositionSelectByTicket(ticket))
+      return;
    Print("RiskManager: [TP1] ", TicketText(ticket), " ", state, " chart=", ChartID(), " 来源=", source,
          " 方向=", (PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY ? "BUY/Bid" : "SELL/Ask"),
          " TP1=", target, " Bid=", bid, " Ask=", ask, " 报价时间毫秒=", SymbolInfoInteger(_Symbol, SYMBOL_TIME_MSC),

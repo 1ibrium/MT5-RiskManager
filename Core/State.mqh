@@ -7,7 +7,7 @@ double g_riskPercent     = 1.0;    // 当前风险百分比，可用面板 +/- �
 bool   g_partialEnable   = true;
 double g_tp1ClosePercent = 50.0;
 bool   g_moveBE          = true;
-int    g_pendingExpiry   = 0;      // 0 一直有效，1/2/3/4 分别为 15 分钟、1 小时、4 小时、当天
+int    g_pendingExpiry   = 0;      // 新单默认：0 一直有效，1/2/3/4 分别为 15 分钟、1 小时、4 小时、当天
 uint   g_lastTradeMs     = 0;      // 上次点击下单的时间，用来防止连点重复开仓
 
 // 图表与订单绑定。拖动预览期间，这些价格可能暂时不同于服务器价格。
@@ -25,6 +25,7 @@ ulong  g_draftBesides    = 0;      // 规划另一张挂单时，暂不绑定原
 // 面板显示与生命周期。刷新按钮时记住当前单号，点击时再核对。
 string g_displayedBEKey  = "";     // 面板上次显示的保本目标，防止点击时误改另一单
 bool   g_displayedBE     = false;
+ulong  g_displayedExpiryTicket = 0; // 面板上次显示的有效时间目标，0 表示只改新单默认值
 string g_status          = "就绪：拖动 SL 线，然后点击 Buy 或 Sell";
 bool   g_statusAlert     = false;
 string g_lastAlert       = "";     // 避免同一句话反复弹窗

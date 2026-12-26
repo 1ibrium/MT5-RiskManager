@@ -25,15 +25,22 @@ bool MouseOnRiskZone(const int x, const int y)
    return PointInRect(x, y, PANEL_X, PANEL_Y + 50, PANEL_W, 24);
 }
 
+bool MouseOnExpiryZone(const int x, const int y)
+{
+   if(g_panelCollapsed)
+      return false;
+   return PointInRect(x, y, PANEL_X + 12, PANEL_Y + 372, 244, 24);
+}
+
 bool MouseOnPendingZone(const int x, const int y)
 {
    if(g_panelCollapsed)
       return PointInRect(x, y, PANEL_X + 12, PANEL_Y + 54, 244, 28);
    if(PointInRect(x, y, PANEL_X, PANEL_Y + 32 + 9 * ROW_H, PANEL_W, ROW_H))
       return true;   // 挂单盈亏比
-   if(PointInRect(x, y, PANEL_X + 12, PANEL_Y + 294, 244, 26))
+   if(PointInRect(x, y, PANEL_X + 12, PANEL_Y + 314, 244, 26))
       return true;   // 挂单按钮
-   if(PointInRect(x, y, PANEL_X + 12, PANEL_Y + 352, 244, 24))
+   if(MouseOnExpiryZone(x, y))
       return true;   // 有效时间
    return false;
 }
@@ -78,29 +85,32 @@ void CreatePanel()
    TextLabel(Obj("L_PENDRR"), PANEL_X + 12, y, "挂单盈亏比", clrSilver, 9);
    TextLabel(Obj("V_PENDRR"), PANEL_X + 118, y, "-", clrWhite, 9);
    y += ROW_H;
+   TextLabel(Obj("L_PENDCASH"), PANEL_X + 12, y, "挂单止损盈亏", clrSilver, 9);
+   TextLabel(Obj("V_PENDCASH"), PANEL_X + 118, y, "--", clrWhite, 9);
+   y += ROW_H;
    TextLabel(Obj("L_SPREAD"), PANEL_X + 12, y, "点差", clrSilver, 9);
    TextLabel(Obj("V_SPREAD"), PANEL_X + 118, y, "-", clrWhite, 9);
 
    Button(Obj("RISK_DN"), PANEL_X + 118, PANEL_Y + 52, 24, 20, "-", C'40,48,64', clrWhite);
    Button(Obj("RISK_UP"), PANEL_X + 228, PANEL_Y + 52, 24, 20, "+", C'40,48,64', clrWhite);
 
-   Button(Obj("BUY"), PANEL_X + 12, PANEL_Y + 258, 118, 32, "BUY", C'18,132,78', clrWhite);
-   Button(Obj("SELL"), PANEL_X + 138, PANEL_Y + 258, 118, 32, "SELL", C'176,52,52', clrWhite);
-   Button(Obj("PENDING"), PANEL_X + 12, PANEL_Y + 294, 244, 26, "挂单", C'36,64,96', clrWhite);
-   Button(Obj("R2"), PANEL_X + 12, PANEL_Y + 324, 244, 24, "入场放到 2R", C'54,72,48', clrWhite);
-   Button(Obj("EXPIRY"), PANEL_X + 12, PANEL_Y + 352, 244, 24, "有效时间: 一直有效", C'40,48,64', clrWhite);
-   Button(Obj("CANCELTP"), PANEL_X + 12, PANEL_Y + 380, 244, 24, "止盈先到撤单: 开", C'24,96,72', clrWhite);
+   Button(Obj("BUY"), PANEL_X + 12, PANEL_Y + 278, 118, 32, "BUY", C'18,132,78', clrWhite);
+   Button(Obj("SELL"), PANEL_X + 138, PANEL_Y + 278, 118, 32, "SELL", C'176,52,52', clrWhite);
+   Button(Obj("PENDING"), PANEL_X + 12, PANEL_Y + 314, 244, 26, "挂单", C'36,64,96', clrWhite);
+   Button(Obj("R2"), PANEL_X + 12, PANEL_Y + 344, 244, 24, "入场放到 2R", C'54,72,48', clrWhite);
+   Button(Obj("EXPIRY"), PANEL_X + 12, PANEL_Y + 372, 244, 24, "有效时间: 一直有效", C'40,48,64', clrWhite);
+   Button(Obj("CANCELTP"), PANEL_X + 12, PANEL_Y + 400, 244, 24, "止盈先到撤单: 开", C'24,96,72', clrWhite);
 
-   Button(Obj("PARTIAL"), PANEL_X + 12, PANEL_Y + 410, 118, 24, "部分止盈: 开", C'40,48,64', clrWhite);
-   Button(Obj("BE"), PANEL_X + 138, PANEL_Y + 410, 118, 24, "TP1后保本: 开", C'40,48,64', clrWhite);
-   Button(Obj("PCT_DN"), PANEL_X + 12, PANEL_Y + 440, 24, 22, "-", C'40,48,64', clrWhite);
-   TextLabel(Obj("V_PCT"), PANEL_X + 44, PANEL_Y + 442, "TP1 平 50%", clrWhite, 9);
-   Button(Obj("PCT_UP"), PANEL_X + 138, PANEL_Y + 440, 24, 22, "+", C'40,48,64', clrWhite);
-   Button(Obj("RESET"), PANEL_X + 170, PANEL_Y + 440, 86, 22, "重置线", C'40,48,64', clrWhite);
-   Button(Obj("CLOSE"), PANEL_X + 12, PANEL_Y + 468, 118, 22, "平掉持仓", C'70,54,28', clrWhite);
-   Button(Obj("ADOPT"), PANEL_X + 138, PANEL_Y + 468, 118, 22, "接管持仓", C'36,64,96', clrWhite);
+   Button(Obj("PARTIAL"), PANEL_X + 12, PANEL_Y + 430, 118, 24, "部分止盈: 开", C'40,48,64', clrWhite);
+   Button(Obj("BE"), PANEL_X + 138, PANEL_Y + 430, 118, 24, "TP1后保本: 开", C'40,48,64', clrWhite);
+   Button(Obj("PCT_DN"), PANEL_X + 12, PANEL_Y + 460, 24, 22, "-", C'40,48,64', clrWhite);
+   TextLabel(Obj("V_PCT"), PANEL_X + 44, PANEL_Y + 462, "TP1 平 50%", clrWhite, 9);
+   Button(Obj("PCT_UP"), PANEL_X + 138, PANEL_Y + 460, 24, 22, "+", C'40,48,64', clrWhite);
+   Button(Obj("RESET"), PANEL_X + 170, PANEL_Y + 460, 86, 22, "重置线", C'40,48,64', clrWhite);
+   Button(Obj("CLOSE"), PANEL_X + 12, PANEL_Y + 488, 118, 22, "平掉持仓", C'70,54,28', clrWhite);
+   Button(Obj("ADOPT"), PANEL_X + 138, PANEL_Y + 488, 118, 22, "接管持仓", C'36,64,96', clrWhite);
 
-   TextLabel(Obj("STATUS"), PANEL_X + 12, PANEL_Y + 496, g_status, clrSilver, 8);
+   TextLabel(Obj("STATUS"), PANEL_X + 12, PANEL_Y + 516, g_status, clrSilver, 8);
    g_panelReady = true;
    ApplyPanelMode();
 }
@@ -112,7 +122,7 @@ void ApplyPanelMode()
    {
       "L_EQ","V_EQ","L_MONEY","V_MONEY","L_SLCASH","V_SLCASH","L_SL","V_SL","L_DIST","V_DIST",
       "L_BUYLOT","V_BUYLOT","L_SELLLOT","V_SELLLOT","L_RR","V_RR","L_PENDRR","V_PENDRR",
-      "L_SPREAD","V_SPREAD","RISK_DN","RISK_UP","R2","EXPIRY","CANCELTP",
+      "L_PENDCASH","V_PENDCASH","L_SPREAD","V_SPREAD","RISK_DN","RISK_UP","R2","EXPIRY","CANCELTP",
       "PARTIAL","BE","PCT_DN","V_PCT","PCT_UP","RESET","CLOSE","ADOPT"
    };
 
@@ -147,16 +157,16 @@ void ApplyPanelMode()
    {
       MovePanelObject("L_RISK", PANEL_X + 12, PANEL_Y + 32 + ROW_H);
       MovePanelObject("V_RISK", PANEL_X + 148, PANEL_Y + 32 + ROW_H);
-      MovePanelObject("BUY", PANEL_X + 12, PANEL_Y + 258);
-      MovePanelObject("SELL", PANEL_X + 138, PANEL_Y + 258);
-      MovePanelObject("PENDING", PANEL_X + 12, PANEL_Y + 294);
+      MovePanelObject("BUY", PANEL_X + 12, PANEL_Y + 278);
+      MovePanelObject("SELL", PANEL_X + 138, PANEL_Y + 278);
+      MovePanelObject("PENDING", PANEL_X + 12, PANEL_Y + 314);
       ObjectSetInteger(0, Obj("BUY"), OBJPROP_XSIZE, 118);
       ObjectSetInteger(0, Obj("SELL"), OBJPROP_XSIZE, 118);
       ObjectSetInteger(0, Obj("PENDING"), OBJPROP_XSIZE, 244);
       ObjectSetInteger(0, Obj("BUY"), OBJPROP_YSIZE, 32);
       ObjectSetInteger(0, Obj("SELL"), OBJPROP_YSIZE, 32);
       ObjectSetInteger(0, Obj("PENDING"), OBJPROP_YSIZE, 26);
-      MovePanelObject("STATUS", PANEL_X + 12, PANEL_Y + 496);
+      MovePanelObject("STATUS", PANEL_X + 12, PANEL_Y + 516);
    }
 }
 

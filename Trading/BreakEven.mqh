@@ -9,7 +9,7 @@ string BoundBreakEvenKey()
    if(g_entryLocked)
    {
       ulong ticket = g_entryTicket;
-      if(ticket != 0 && IsManagedTicket(ticket) && TradeArmed(ticket) &&
+      if(ticket != 0 && IsManagedTicket(ticket) && TradeArmed(ticket) && !ExitPending(ticket) &&
          GlobalVariableGet(TicketKey(ticket, "PART")) > 0.5 &&
          GlobalVariableGet(TicketKey(ticket, "DONE")) < 0.5)
          return TicketKey(ticket, "BE");
@@ -27,6 +27,12 @@ void ToggleBreakEven()
       return;
    RefreshEntryLock();
    RefreshPendingLines();
+   TradeGuard guard;
+   if(g_entryTicket != 0 && !guard.Acquire(g_entryTicket))
+   {
+      SetStatus("持仓正在处理，保本未修改，请核对后重试");
+      return;
+   }
    string key = BoundBreakEvenKey();
    if(key != g_displayedBEKey)
    {

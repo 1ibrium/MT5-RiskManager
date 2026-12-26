@@ -27,7 +27,19 @@ void HandlePanelWheel(const int delta)
 
    if(MouseOnRiskZone(g_mouseX, g_mouseY))
    {
-      g_riskPercent = ClampRisk(g_riskPercent + steps * 0.01);
+      g_riskPercent = ClampRisk(g_riskPercent + steps * RiskStep());
+      SaveState();
+      UpdatePanel();
+      RestoreChartScale();
+      return;
+   }
+
+   // 已绑定挂单时，只允许在有效时间按钮上滚轮改服务器到期时间，避免划过挂单按钮误改。
+   if(g_pending.ticket != 0)
+   {
+      if(!MouseOnExpiryZone(g_mouseX, g_mouseY))
+         return;
+      ChangePendingExpiry(steps > 0 ? 1 : -1, false);
       SaveState();
       UpdatePanel();
       RestoreChartScale();
@@ -36,11 +48,7 @@ void HandlePanelWheel(const int delta)
 
    if(MouseOnPendingZone(g_mouseX, g_mouseY))
    {
-      g_pendingExpiry += (steps > 0 ? 1 : -1);
-      if(g_pendingExpiry > 4)
-         g_pendingExpiry = 4;
-      if(g_pendingExpiry < 0)
-         g_pendingExpiry = 0;
+      ChangePendingExpiry(steps > 0 ? 1 : -1, false);
       SaveState();
       UpdatePanel();
       RestoreChartScale();
@@ -52,9 +60,9 @@ void HandlePanelWheel(const int delta)
 void HandleClick(const string name)
 {
    if(name == Obj("RISK_DN"))
-      g_riskPercent = ClampRisk(g_riskPercent - 0.01);
+      g_riskPercent = ClampRisk(g_riskPercent - RiskStep());
    else if(name == Obj("RISK_UP"))
-      g_riskPercent = ClampRisk(g_riskPercent + 0.01);
+      g_riskPercent = ClampRisk(g_riskPercent + RiskStep());
    else if(name == Obj("PCT_DN"))
       g_tp1ClosePercent = ClampPercent(g_tp1ClosePercent - 10.0);
    else if(name == Obj("PCT_UP"))
@@ -72,11 +80,7 @@ void HandleClick(const string name)
    else if(name == Obj("R2"))
       PlacePendingAt2R();
    else if(name == Obj("EXPIRY"))
-   {
-      g_pendingExpiry++;
-      if(g_pendingExpiry > 4)
-         g_pendingExpiry = 0;
-   }
+      ChangePendingExpiry(1, true);
    else if(name == Obj("CANCELTP"))
       g_cancelIfTpHit = !g_cancelIfTpHit;
    else if(name == Obj("CLOSE"))

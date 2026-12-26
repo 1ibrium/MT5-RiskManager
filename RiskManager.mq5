@@ -2,7 +2,7 @@
 // 使用说明见 README.md；按功能找代码、追踪订单流程见 ARCHITECTURE.md。
 
 // EA 属性、面板标题和启动日志共用同一个版本号。
-#define RM_VERSION "1.40"
+#define RM_VERSION "1.43"
 
 #property copyright   "Risk Manager, MIT License"
 #property link        ""
@@ -15,6 +15,7 @@
 #include "Core\Types.mqh"
 #include "Core\State.mqh"
 #include "Core\VolumeMath.mqh"
+#include "Core\ExecutionRules.mqh"
 #include "Core\Market.mqh"
 #include "Core\ChartState.mqh"
 #include "Core\Logger.mqh"
@@ -22,6 +23,7 @@
 // 交易规则、订单执行与回执
 #include "Trading\RiskCalculator.mqh"
 #include "Trading\TradeChecks.mqh"
+#include "Trading\TradeGuard.mqh"
 #include "Trading\TradeRecords.mqh"
 #include "Trading\TradeLookup.mqh"
 #include "Trading\OrderService.mqh"
@@ -29,6 +31,7 @@
 #include "Trading\PendingEdits.mqh"
 #include "Trading\PositionManager.mqh"
 #include "Trading\BreakEven.mqh"
+#include "Trading\ExitExecution.mqh"
 #include "Trading\TakeProfit.mqh"
 #include "Trading\TradeEvents.mqh"
 

@@ -28,56 +28,43 @@ void HandleTradeUpdate(const MqlTradeTransaction &trans)
    ulong ident = (ulong)HistoryDealGetInteger(trans.deal, DEAL_POSITION_ID);
    ulong order = (ulong)HistoryDealGetInteger(trans.deal, DEAL_ORDER);
    ulong ticket = PositionTicketByIdentifier(ident);
-   if(ticket == 0)
-      ticket = ident;
    if(ticket == 0 || !PositionSelectByTicket(ticket))
       return;
    if(PositionGetInteger(POSITION_MAGIC) != (long)InpMagic
-      && HistoryDealGetInteger(trans.deal, DEAL_MAGIC) != (long)InpMagic)
+      || HistoryDealGetInteger(trans.deal, DEAL_MAGIC) != (long)InpMagic)
       return;
-   if(GlobalVariableCheck(TicketKey(ticket, "TP1")))
+   if(TradeArmed(ticket))
       return;
 
-   CopyPendingToPosition(order, ticket);
-   if(!GlobalVariableCheck(TicketKey(ticket, "TP1")))
-      CopyPendingToPosition(ident, ticket);
-   if(!TradeArmed(ticket))
-      SetAlertStatus("危险：持仓 " + TicketText(ticket) + " 成交后未接上止盈记录");
+   // 交易回调可能先于发送方保存计划到达。下一次持仓检查仍会尝试恢复。
+   CopyPendingToPosition(order, ticket, ident);
 }
 
-// TP1 可能直接触发整单平仓。只能恢复能对应到本持仓的记录，不能猜测止盈价。
+// 仅在正常持仓检查发现缺失时查历史。尽量避免每次报价都额外扫描全部持仓。
+bool RecoverTrade(const ulong ticket)
+{
+   if(!PositionSelectByTicket(ticket) || PositionGetString(POSITION_SYMBOL) != _Symbol ||
+      PositionGetInteger(POSITION_MAGIC) != (long)InpMagic)
+      return false;
+   ulong ident = (ulong)PositionGetInteger(POSITION_IDENTIFIER);
+   ulong order = SavedEntryOrder(ident);
+   if(order != 0)
+      CopyPendingToPosition(order, ticket, ident);
+   if(!TradeArmed(ticket))
+      return false;
+   SetStatus("已恢复持仓 " + TicketText(ticket) + " 的止盈设置");
+   return true;
+}
+
+// 只在 EA 启动时主动恢复一次，之后由成交回调和逐单检查接力。
 void RecoverPendingFills()
 {
-   int recovered = 0;
-   ulong recoveredTicket = 0;
-
    for(int i = PositionsTotal() - 1; i >= 0; i--)
    {
       ulong ticket = PositionGetTicket(i);
-      if(ticket == 0 || !PositionSelectByTicket(ticket))
-         continue;
-      if(PositionGetInteger(POSITION_MAGIC) != (long)InpMagic)
-         continue;
-      if(PositionGetString(POSITION_SYMBOL) != _Symbol)
-         continue;
-      if(GlobalVariableCheck(TicketKey(ticket, "TP1")) && GlobalVariableCheck(TicketKey(ticket, "PART")))
-         continue;
-
-      ulong ident = (ulong)PositionGetInteger(POSITION_IDENTIFIER);
-      if(GlobalVariableCheck(PendingOrderKey(ident, "TP1")))
-         CopyPendingToPosition(ident, ticket);
-
-      if(TradeArmed(ticket))
-      {
-         recovered++;
-         recoveredTicket = ticket;
-      }
+      if(ticket != 0 && !TradeArmed(ticket))
+         RecoverTrade(ticket);
    }
-
-   if(recovered == 1)
-      SetStatus("已恢复持仓 " + TicketText(recoveredTicket) + " 的止盈设置");
-   else if(recovered > 1)
-      SetStatus("已恢复 " + IntegerToString(recovered) + " 笔持仓的止盈设置");
 }
 
 #endif // RM_TRADING_TRADEEVENTS_MQH

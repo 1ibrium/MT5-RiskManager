@@ -13,17 +13,21 @@ string TicketKey(const ulong ticket, const string field)
    return "RM.T." + IntegerToString((long)ticket) + "." + field;
 }
 
-void RememberPendingOrder(const ulong order, const bool partial)
+// 市价单同样先按回执订单号暂存。最后写 PART，其他图表不会读到半份计划。
+bool RememberPendingOrder(const ulong order, const bool partial, const bool market = false)
 {
    if(order == 0)
-      return;
-   GlobalVariableSet(PendingOrderKey(order, "TP1"), NormalizePrice(g_tp1Price));
-   GlobalVariableSet(PendingOrderKey(order, "TP2"), partial ? NormalizePrice(g_tp2Price) : 0.0);
-   GlobalVariableSet(PendingOrderKey(order, "PCT"), g_tp1ClosePercent);
-   GlobalVariableSet(PendingOrderKey(order, "BE"), g_moveBE ? 1.0 : 0.0);
-   GlobalVariableSet(PendingOrderKey(order, "PART"), partial ? 1.0 : 0.0);
-   GlobalVariableSet(PendingOrderKey(order, "ENTRY"), NormalizePrice(g_entryPrice));
-   GlobalVariableSet(PendingOrderKey(order, "SL"), NormalizePrice(g_slPrice));
+      return false;
+   bool saved = GlobalVariableSet(PendingOrderKey(order, "TP1"), NormalizePrice(g_tp1Price)) != 0 &&
+                GlobalVariableSet(PendingOrderKey(order, "TP2"), partial ? NormalizePrice(g_tp2Price) : 0.0) != 0 &&
+                GlobalVariableSet(PendingOrderKey(order, "PCT"), g_tp1ClosePercent) != 0 &&
+                GlobalVariableSet(PendingOrderKey(order, "BE"), g_moveBE ? 1.0 : 0.0) != 0 &&
+                GlobalVariableSet(PendingOrderKey(order, "ENTRY"), market ? 0.0 : NormalizePrice(g_entryPrice)) != 0 &&
+                GlobalVariableSet(PendingOrderKey(order, "SL"), NormalizePrice(g_slPrice)) != 0 &&
+                GlobalVariableSet(PendingOrderKey(order, "PART"), partial ? 1.0 : 0.0) != 0;
+   if(!saved)
+      SetAlertStatus(TicketText(order) + " 已受理但计划保存失败，请核对，勿重复下单");
+   return saved;
 }
 
 // 原生拖单由 MT5 直接发给服务器。只读取确认后的价格，绝不再发反向改单。
@@ -57,21 +61,27 @@ void SyncPendingTargets(const ulong order, const double entry, const double sl, 
 }
 
 // 订单号与持仓号可能不同。成交时转移原挂单的整套计划，不用当前面板的默认值覆盖。
-void CopyPendingToPosition(const ulong order, const ulong ticket)
+void CopyPendingToPosition(const ulong order, const ulong ticket, const ulong ident)
 {
-   if(order == 0 || ticket == 0 || !GlobalVariableCheck(PendingOrderKey(order, "TP1")))
+   TradeGuard guard;
+   if(order == 0 || ident == 0 || !guard.Acquire(ticket) || !PositionSelectByTicket(ticket) ||
+      PositionGetString(POSITION_SYMBOL) != _Symbol || PositionGetInteger(POSITION_MAGIC) != (long)InpMagic ||
+      (ulong)PositionGetInteger(POSITION_IDENTIFIER) != ident || TradeArmed(ticket) ||
+      !GlobalVariableCheck(PendingOrderKey(order, "TP1")) || !GlobalVariableCheck(PendingOrderKey(order, "PART")))
       return;
    // 改单后立即成交时可能来不及刷新图表。按最终订单价格补同步，不用滑点后的成交价推算。
-   if(HistoryOrderSelect(order) && HistoryOrderGetInteger(order, ORDER_STATE) == ORDER_STATE_FILLED &&
+   if(GlobalVariableGet(PendingOrderKey(order, "ENTRY")) > 0.0 &&
+      HistoryOrderSelect(order) && HistoryOrderGetInteger(order, ORDER_STATE) == ORDER_STATE_FILLED &&
       HistoryOrderGetString(order, ORDER_SYMBOL) == _Symbol && HistoryOrderGetInteger(order, ORDER_MAGIC) == (long)InpMagic)
       SyncPendingTargets(order, HistoryOrderGetDouble(order, ORDER_PRICE_OPEN),
                          HistoryOrderGetDouble(order, ORDER_SL), HistoryOrderGetDouble(order, ORDER_TP));
-   GlobalVariableSet(TicketKey(ticket, "TP1"), GlobalVariableGet(PendingOrderKey(order, "TP1")));
-   GlobalVariableSet(TicketKey(ticket, "TP2"), GlobalVariableGet(PendingOrderKey(order, "TP2")));
-   GlobalVariableSet(TicketKey(ticket, "PCT"), GlobalVariableGet(PendingOrderKey(order, "PCT")));
-   GlobalVariableSet(TicketKey(ticket, "BE"), GlobalVariableGet(PendingOrderKey(order, "BE")));
-   GlobalVariableSet(TicketKey(ticket, "PART"), GlobalVariableGet(PendingOrderKey(order, "PART")));
-   GlobalVariableSet(TicketKey(ticket, "DONE"), 0.0);
+   if(GlobalVariableSet(TicketKey(ticket, "TP1"), GlobalVariableGet(PendingOrderKey(order, "TP1"))) == 0 ||
+      GlobalVariableSet(TicketKey(ticket, "TP2"), GlobalVariableGet(PendingOrderKey(order, "TP2"))) == 0 ||
+      GlobalVariableSet(TicketKey(ticket, "PCT"), GlobalVariableGet(PendingOrderKey(order, "PCT"))) == 0 ||
+      GlobalVariableSet(TicketKey(ticket, "BE"), GlobalVariableGet(PendingOrderKey(order, "BE"))) == 0 ||
+      GlobalVariableSet(TicketKey(ticket, "DONE"), 0.0) == 0 ||
+      GlobalVariableSet(TicketKey(ticket, "PART"), GlobalVariableGet(PendingOrderKey(order, "PART"))) == 0)
+      return; // 保留原始订单记录，供下一轮恢复
    ForgetPendingOrder(order);
 }
 
@@ -125,11 +135,15 @@ void ForgetTrade(const ulong ticket)
    GlobalVariableDel(TicketKey(ticket, "DONE"));
    GlobalVariableDel(TicketKey(ticket, "TAKE"));
    GlobalVariableDel(TicketKey(ticket, "TP1RETRY"));
+   GlobalVariableDel(TicketKey(ticket, "XCOOL"));
+   ClearExit(ticket);
 }
 
 // 全局变量跨图表共享。不能因为一张挂单从活动列表消失就删除它，成交回调可能还没到。
 void CleanupTradeRecords()
 {
+   if(!TerminalInfoInteger(TERMINAL_CONNECTED))
+      return;
    // 持仓已经不在了，就把对应记录清掉，避免全局变量越积越多。
    int total = GlobalVariablesTotal();
    for(int k = total - 1; k >= 0; k--)
@@ -137,11 +151,15 @@ void CleanupTradeRecords()
       string name = GlobalVariableName(k);
       if(StringFind(name, "RM.T.") != 0)
          continue;
-      if(StringFind(name, ".TP1") < 0)
+      if(StringSubstr(name, StringLen(name) - 4) != ".TP1")
          continue;
       string ticketText = StringSubstr(name, 5, StringLen(name) - 5 - 4);
       ulong ticket = (ulong)StringToInteger(ticketText);
-      if(ticket > 0 && !PositionSelectByTicket(ticket) && PositionTicketByIdentifier(ticket) == 0)
+      if(ticket == 0 || PositionSelectByTicket(ticket) || PositionTicketByIdentifier(ticket) != 0)
+         continue;
+      // 其他图表正在核对回执时不能删掉它的执行账本。
+      TradeGuard guard;
+      if(guard.Acquire(ticket) && !PositionSelectByTicket(ticket))
          ForgetTrade(ticket);
    }
 
@@ -166,7 +184,7 @@ void CleanupTradeRecords()
       string orderName = GlobalVariableName(n);
       if(StringFind(orderName, "RM.O.") != 0)
          continue;
-      if(StringFind(orderName, ".TP1") < 0)
+      if(StringSubstr(orderName, StringLen(orderName) - 4) != ".TP1")
          continue;
       string orderText = StringSubstr(orderName, 5, StringLen(orderName) - 5 - 4);
       ulong orderTicket = (ulong)StringToInteger(orderText);
