@@ -1,4 +1,4 @@
-﻿// 图表对象基础控件。对象名前缀也由 RemoveRiskManager 清理脚本识别。
+﻿// 图表对象基础控件。
 #ifndef RM_UI_CONTROLS_MQH
 #define RM_UI_CONTROLS_MQH
 
