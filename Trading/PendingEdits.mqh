@@ -26,11 +26,13 @@ bool ReadSinglePending(PendingView &view)
    view.ticket = ticket;
    view.entry = OrderGetDouble(ORDER_PRICE_OPEN);
    view.sl = OrderGetDouble(ORDER_SL);
-   view.tp = OrderGetDouble(ORDER_TP);
+   view.serverTP = OrderGetDouble(ORDER_TP);
+   view.trail = (TrailMode)(int)GlobalVariableGet(PendingOrderKey(ticket, "TRAIL"));
    view.volume = OrderGetDouble(ORDER_VOLUME_CURRENT);
    view.timeType = (ENUM_ORDER_TYPE_TIME)OrderGetInteger(ORDER_TYPE_TIME);
    view.expiry = (datetime)OrderGetInteger(ORDER_TIME_EXPIRATION);
-   SyncPendingTargets(ticket, view.entry, view.sl, view.tp);
+   SyncPendingTargets(ticket, view.entry, view.sl, view.serverTP);
+   view.tp = view.trail == FIXED_TP2 ? view.serverTP : GlobalVariableGet(PendingOrderKey(ticket, "TP2"));
    view.partial = GlobalVariableGet(PendingOrderKey(ticket, "PART")) > 0.5;
    view.tp1 = GlobalVariableGet(PendingOrderKey(ticket, "TP1"));
    return true;
@@ -38,8 +40,7 @@ bool ReadSinglePending(PendingView &view)
 
 bool SamePending(const PendingView &a, const PendingView &b)
 {
-   return a.ticket == b.ticket && a.type == b.type && a.entry == b.entry && a.sl == b.sl &&
-          a.tp == b.tp && a.tp1 == b.tp1 && a.volume == b.volume && a.partial == b.partial &&
+   return SamePendingPrices(a, b) &&
           a.timeType == b.timeType && a.expiry == b.expiry;
 }
 
@@ -49,13 +50,15 @@ bool ValidatePendingDrag(const PendingView &p, const TradeLineId line, string &r
    bool buy = p.type == ORDER_TYPE_BUY_LIMIT || p.type == ORDER_TYPE_BUY_STOP;
    bool above = p.type == ORDER_TYPE_BUY_STOP || p.type == ORDER_TYPE_SELL_LIMIT;
    double market = buy ? AskPrice() : BidPrice();
-   if(p.entry <= 0.0 || p.sl <= 0.0 || p.tp1 <= 0.0 || p.tp <= 0.0 || p.volume <= 0.0 || market <= 0.0)
+   if(p.entry <= 0.0 || p.sl <= 0.0 || p.tp1 <= 0.0 || (p.trail != TRAIL_TP2 && p.tp <= 0.0) || p.volume <= 0.0 || market <= 0.0)
       reason = "价格或手数无效，请核对挂单";
    else if(line == RM_LINE_ENTRY && (above ? p.entry < market + PendingAway() : p.entry > market - PendingAway()))
       reason = "入场太近或会改变挂单类型";
-   else if(!CheckEntryStops(buy, p.entry, p.sl, p.tp, reason))
+   else if(!CheckEntryStops(buy, p.entry, p.sl, p.serverTP, reason))
       return false;
-   else if(p.partial && (buy ? (p.tp1 <= p.entry || p.tp1 >= p.tp) : (p.tp1 >= p.entry || p.tp1 <= p.tp)))
+   else if(p.trail == TRAIL_TP2 && (buy ? p.tp1 <= p.entry : p.tp1 >= p.entry))
+      reason = "TP1 必须在入场价的盈利一侧";
+   else if(p.partial && p.trail != TRAIL_TP2 && (buy ? (p.tp1 <= p.entry || p.tp1 >= p.tp) : (p.tp1 >= p.entry || p.tp1 <= p.tp)))
       reason = "TP1 必须在入场与 TP2 之间";
    else if(g_cancelIfTpHit && (buy ? BidPrice() >= p.tp1 : AskPrice() <= p.tp1))
       reason = "报价已到 TP1，拒绝改单";
@@ -88,12 +91,14 @@ void ApplyPendingDrag(const TradeLineId line)
       if(!p.partial)
          p.tp = p.tp1;
    }
-   else if(line == RM_LINE_TP2 && p.partial)
+   else if(line == RM_LINE_TP2 && p.partial && p.trail != TRAIL_TP2)
       p.tp = g_tp2Price;
    else if(line == RM_LINE_ENTRY)
       p.entry = g_entryPrice;
    else
       return;
+   if(p.trail == FIXED_TP2)
+      p.serverTP = p.tp;
    if(SamePending(p, g_pending))
       return;
    string reason = "";
@@ -102,15 +107,19 @@ void ApplyPendingDrag(const TradeLineId line)
       SetStatus(tag + " 未修改：" + reason);
       return;
    }
-   if(line == RM_LINE_TP1 && p.partial)
+   if((line == RM_LINE_TP1 && p.partial) || (line == RM_LINE_TP2 && p.trail == TRAIL_TP3))
    {
-      if(!OrderSelect(p.ticket) || OrderGetInteger(ORDER_STATE) != ORDER_STATE_PLACED ||
-         !GlobalVariableSetOnCondition(PendingOrderKey(p.ticket, "TP1"), p.tp1, g_pending.tp1))
+      bool first = line == RM_LINE_TP1;
+      string field = first ? "TP1" : "TP2";
+      double price = first ? p.tp1 : p.tp;
+      TradeGuard guard;
+      if(!guard.Acquire(p.ticket) || !OrderSelect(p.ticket) || OrderGetInteger(ORDER_STATE) != ORDER_STATE_PLACED ||
+         !GlobalVariableSetOnCondition(PendingOrderKey(p.ticket, field), price, first ? g_pending.tp1 : g_pending.tp))
       {
-         SetStatus(tag + " 本地 TP1 未修改，请核对");
+         SetStatus(tag + " 本地 " + field + " 未修改，请核对");
          return;
       }
-      SetStatus(tag + " 本地 TP1 已改到 " + DoubleToString(p.tp1, _Digits));
+      SetStatus(tag + " 本地 " + field + " 已改到 " + DoubleToString(price, _Digits));
       return;
    }
 
@@ -127,7 +136,7 @@ void ApplyPendingDrag(const TradeLineId line)
 bool SamePendingPrices(const PendingView &a, const PendingView &b)
 {
    return a.ticket == b.ticket && a.type == b.type && a.entry == b.entry && a.sl == b.sl &&
-          a.tp == b.tp && a.tp1 == b.tp1 && a.volume == b.volume && a.partial == b.partial;
+          a.trail == b.trail && a.serverTP == b.serverTP && a.tp == b.tp && a.tp1 == b.tp1 && a.volume == b.volume && a.partial == b.partial;
 }
 
 bool PendingExpiryMatches(const PendingView &view, const ENUM_ORDER_TYPE_TIME typeTime, const datetime expiration)

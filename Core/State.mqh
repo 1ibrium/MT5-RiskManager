@@ -4,6 +4,10 @@
 
 // 新单参数。开仓或挂单后，执行计划改从 TradeRecords 的按单记录读取。
 double g_riskPercent     = 1.0;    // 当前风险百分比，可用面板 +/- 调整
+TrailMode g_trailMode = FIXED_TP2;
+double g_trailR = 1.0;
+bool g_trailPending = false;
+ulong g_trailTicket = 0; // 0 表示调整新单
 bool   g_partialEnable   = true;
 double g_tp1ClosePercent = 50.0;
 bool   g_moveBE          = true;

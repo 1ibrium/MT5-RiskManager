@@ -81,8 +81,8 @@ void RefreshManagedLines()
    double tp1 = partial ? GlobalVariableGet(TicketKey(ticket, "TP1")) : tp;
    ShowManagedPrice("SL", g_slPrice, sl);
    ShowManagedPrice("TP1", g_tp1Price, tp1);
-   if(partial)
-      ShowManagedPrice("TP2", g_tp2Price, tp);
+   if(partial && PositionTrail(ticket) != TRAIL_TP2)
+      ShowManagedPrice("TP2", g_tp2Price, PositionTrail(ticket) == TRAIL_TP3 ? GlobalVariableGet(TicketKey(ticket, "TP2")) : tp);
 }
 
 void RefreshPendingLines()
@@ -106,14 +106,14 @@ void RefreshPendingLines()
    ShowManagedPrice("ENTRY", g_entryPrice, view.entry);
    ShowManagedPrice("SL", g_slPrice, view.sl);
    ShowManagedPrice("TP1", g_tp1Price, view.tp1);
-   if(view.partial)
+   if(view.partial && view.trail != TRAIL_TP2)
       ShowManagedPrice("TP2", g_tp2Price, view.tp);
    if(changed)
    {
       bool buy = view.type == ORDER_TYPE_BUY_LIMIT || view.type == ORDER_TYPE_BUY_STOP;
-      if(view.sl <= 0.0 || view.tp <= 0.0)
+      if(view.sl <= 0.0 || (view.trail != TRAIL_TP2 && view.tp <= 0.0))
          SetAlertStatus(TicketText(view.ticket) + " 挂单缺少 SL 或 TP，请在 MT5 补上");
-      else if(view.partial && (view.tp1 <= 0.0 || (buy ? (view.tp1 <= view.entry || view.tp1 >= view.tp)
+      else if(view.partial && view.trail != TRAIL_TP2 && (view.tp1 <= 0.0 || (buy ? (view.tp1 <= view.entry || view.tp1 >= view.tp)
                                                      : (view.tp1 >= view.entry || view.tp1 <= view.tp))))
          SetAlertStatus(TicketText(view.ticket) + " TP1 不在入场和 TP2 之间，请调整");
    }

@@ -2,13 +2,13 @@
 // 使用说明见 README.md；按功能找代码、追踪订单流程见 ARCHITECTURE.md。
 
 // EA 属性、面板标题和启动日志共用同一个版本号。
-#define RM_VERSION "1.43"
+#define RM_VERSION "1.45"
 
 #property copyright   "Risk Manager, MIT License"
 #property link        ""
 #property version     RM_VERSION
 #property description "按账户净值百分比计算手数。拖动止损线后实时更新手数，点击 Buy / Sell 下单。"
-#property description "支持 TP1 部分平仓，剩余仓位可推到保本，再由 TP2 离场。"
+#property description "支持 TP1 部分平仓，剩余仓位可推到保本，选择固定 TP2 或 TP2 / TP3 滑动止盈。"
 
 // 基础配置、图表状态与公共计算
 #include "Core\Config.mqh"
@@ -31,6 +31,7 @@
 #include "Trading\PendingEdits.mqh"
 #include "Trading\PositionManager.mqh"
 #include "Trading\BreakEven.mqh"
+#include "Trading\TrailingStop.mqh"
 #include "Trading\ExitExecution.mqh"
 #include "Trading\TakeProfit.mqh"
 #include "Trading\TradeEvents.mqh"
@@ -38,6 +39,7 @@
 // 图表控件、行情显示与用户操作
 #include "UI\Controls.mqh"
 #include "UI\PanelLayout.mqh"
+#include "UI\TrailControls.mqh"
 #include "UI\Panel.mqh"
 #include "UI\TradeLines.mqh"
 #include "UI\Bindings.mqh"
@@ -76,8 +78,9 @@ int OnInit()
    if(!EventSetMillisecondTimer(200))
       Print("RiskManager: [TP1] 定时器启动失败，仅靠报价检查，error=", GetLastError());
    UpdatePanel();
-   SetStatus("v" + RM_VERSION + " 就绪：" + _Symbol + "  只拖右侧色块来移动线");
+   SetStatus("v" + RM_VERSION + " TP1图表触价 就绪：" + _Symbol + "  只拖右侧色块来移动线");
    RecoverPendingFills();
+   g_tp1StartMsc = SymbolInfoInteger(_Symbol, SYMBOL_TIME_MSC);
    g_objectsReady = true;
    return INIT_SUCCEEDED;
 }

@@ -9,6 +9,16 @@ double BidPrice() { return SymbolInfoDouble(_Symbol, SYMBOL_BID); }
 double AskPrice() { return SymbolInfoDouble(_Symbol, SYMBOL_ASK); }
 
 // 该品种价格跳动的最小单位。大多数外汇是 Point，有的品种 tick size 更大。
+bool TP1UsesLast()
+{
+   return SymbolInfoInteger(_Symbol, SYMBOL_CHART_MODE) == SYMBOL_CHART_MODE_LAST;
+}
+
+double TP1ChartPrice()
+{
+   return TP1UsesLast() ? SymbolInfoDouble(_Symbol, SYMBOL_LAST) : BidPrice();
+}
+
 double TickSize()
 {
    double tick = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);

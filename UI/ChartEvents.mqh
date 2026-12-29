@@ -67,6 +67,18 @@ void HandleClick(const string name)
       g_tp1ClosePercent = ClampPercent(g_tp1ClosePercent - 10.0);
    else if(name == Obj("PCT_UP"))
       g_tp1ClosePercent = ClampPercent(g_tp1ClosePercent + 10.0);
+   else if(name == Obj("TRMODE"))
+   {
+      g_partialEnable = true;
+      g_trailMode = g_trailMode == FIXED_TP2 ? TRAIL_TP2 : (g_trailMode == TRAIL_TP2 ? TRAIL_TP3 : FIXED_TP2);
+      g_trailTicket = 0;
+      g_trailPending = false;
+      SetStatus("新单 " + TrailName(g_trailMode));
+   }
+   else if(name == Obj("TRSCOPE"))
+      NextTrailTicket();
+   else if(name == Obj("TRDN") || name == Obj("TRUP"))
+      AdjustTrail(name == Obj("TRUP") ? 0.1 : -0.1);
    else if(name == Obj("PARTIAL"))
       g_partialEnable = !g_partialEnable;
    else if(name == Obj("BE"))

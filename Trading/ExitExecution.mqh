@@ -12,6 +12,8 @@ bool ExitPending(const ulong ticket)
 void ClearExit(const ulong ticket)
 {
    GlobalVariableDel(TicketKey(ticket, "XGOAL"));
+   GlobalVariableDel(TicketKey(ticket, "XSIDE"));
+   GlobalVariableDel(TicketKey(ticket, "XCOOL"));
    GlobalVariableDel(TicketKey(ticket, "XBASE"));
    GlobalVariableDel(TicketKey(ticket, "XREF"));
    GlobalVariableDel(TicketKey(ticket, "XTIME"));
@@ -28,7 +30,10 @@ bool SubmitTP1Exit(const ulong ticket, const double before, const double target,
       SetAlertStatus(TicketText(ticket) + " TP1 差额不符合手数规则，请核对");
       return false;
    }
+   if(!PositionSelectByTicket(ticket))
+      return false;
    if(GlobalVariableSet(TicketKey(ticket, "XREF"), 0.0) == 0 ||
+      GlobalVariableSet(TicketKey(ticket, "XSIDE"), (double)PositionGetInteger(POSITION_TYPE)) == 0 ||
       GlobalVariableSet(TicketKey(ticket, "XBASE"), before) == 0 ||
       GlobalVariableSet(TicketKey(ticket, "XTIME"), (double)TimeLocal()) == 0 ||
       GlobalVariableSet(TicketKey(ticket, "XRETRY"), retry ? 1.0 : 0.0) == 0 ||
@@ -40,11 +45,22 @@ bool SubmitTP1Exit(const ulong ticket, const double before, const double target,
    GlobalVariablesFlush();
    MqlTradeResult res = {};
    bool accepted = CloseVolume(ticket, lots, before, res);
-   if(!accepted && res.order == 0 && res.deal == 0 && DefiniteRejection(res.retcode) && !retry)
+   if(!accepted && res.order == 0 && res.deal == 0 && DefiniteRejection(res.retcode))
    {
-      ClearExit(ticket);
-      GlobalVariableSet(TicketKey(ticket, "XCOOL"), (double)TimeLocal() + 5.0);
-      SetStatus(TicketText(ticket) + " TP1 请求被拒，5 秒后重新检查");
+      if(target == 0.0)
+      {
+         // 无法分批时沿用服务器 TP1 全平的重新检查规则。
+         ClearExit(ticket);
+         GlobalVariableSet(TicketKey(ticket, "XCOOL"), (double)TimeLocal() + 5.0);
+         return false;
+      }
+      // 仅明确拒绝且没有回执号时标记为可重发。XREF=0 仍表示结果未知。
+      if(!GlobalVariableSet(TicketKey(ticket, "XCOOL"), (double)TimeLocal() + 5.0) ||
+         !GlobalVariableSet(TicketKey(ticket, "XREF"), -1.0))
+         SetAlertStatus(TicketText(ticket) + " TP1 拒单状态保存失败，请核对");
+      else
+         SetAlertStatus(TicketText(ticket) + " TP1 被拒，5 秒后按原计划重试");
+      GlobalVariablesFlush();
       return false;
    }
 
@@ -96,9 +112,24 @@ void ReconcileTP1Exit(const ulong ticket)
    if(!PositionSelectByTicket(ticket))
       return;
    ulong ident = (ulong)PositionGetInteger(POSITION_IDENTIFIER);
-   ulong order = (ulong)GlobalVariableGet(TicketKey(ticket, "XREF"));
+   double reference = GlobalVariableGet(TicketKey(ticket, "XREF"));
    double before = GlobalVariableGet(TicketKey(ticket, "XBASE"));
    double target = GlobalVariableGet(TicketKey(ticket, "XGOAL"));
+   if(reference == -1.0)
+   {
+      if(GlobalVariableGet(TicketKey(ticket, "XCOOL")) > (double)TimeLocal())
+         return;
+      bool sameSide = GlobalVariableCheck(TicketKey(ticket, "XSIDE")) &&
+                      GlobalVariableGet(TicketKey(ticket, "XSIDE")) == PositionGetInteger(POSITION_TYPE);
+      if(!TP1RetryReady(before, PositionGetDouble(POSITION_VOLUME), target, sameSide))
+      {
+         SetAlertStatus(TicketText(ticket) + " TP1 拒单后仓位变化，暂停重试，请核对");
+         return;
+      }
+      SubmitTP1Exit(ticket, before, target, GlobalVariableGet(TicketKey(ticket, "XRETRY")) > 0.5);
+      return;
+   }
+   ulong order = (ulong)reference;
    double age = (double)TimeLocal() - GlobalVariableGet(TicketKey(ticket, "XTIME"));
    double filled = 0.0;
    bool finalOrder = ReadExitFills(order, ident, filled);
@@ -116,22 +147,14 @@ void ReconcileTP1Exit(const ulong ticket)
    ENUM_POSITION_TYPE side = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
    if(decision == EXIT_SHORT)
    {
-      // 仅当上一单已经结束、差额可拆、价格仍满足 TP1，才允许补一次差额。
+      // 仅当上一单已经结束、差额可拆，才允许补一次差额。
       if(target <= 0.0 || !GlobalVariableCheck(TicketKey(ticket, "XRETRY")) ||
          GlobalVariableGet(TicketKey(ticket, "XRETRY")) > 0.5)
       {
          SetAlertStatus(TicketText(ticket) + " TP1 仍未足额成交，请人工核对");
          return;
       }
-      double tp1 = GlobalVariableGet(TicketKey(ticket, "TP1"));
-      double open = PositionGetDouble(POSITION_PRICE_OPEN);
-      bool buy = side == POSITION_TYPE_BUY;
-      double price = buy ? BidPrice() : AskPrice();
-      if(tp1 <= 0.0 || price <= 0.0 || (buy ? (tp1 <= open || price < tp1) : (tp1 >= open || price > tp1)))
-      {
-         SetStatus(TicketText(ticket) + " TP1 部分成交，等待再次到价补差额");
-         return;
-      }
+      // 首次触价已经确定原计划。核对本次成交后只补差额，不再等待第二次触价。
       Print("RiskManager: ", TicketText(ticket), " TP1 已成交=", filled, " 仅补差额=", current - target);
       SubmitTP1Exit(ticket, current, target, true);
       return;
@@ -144,6 +167,7 @@ void ReconcileTP1Exit(const ulong ticket)
    ClearExit(ticket);
    GlobalVariablesFlush();
    MoveStopToBreakEven(ticket, side, GlobalVariableGet(TicketKey(ticket, "BE")) > 0.5);
+   ManageTrailingStop(ticket);
    SetStatus(TicketText(ticket) + " TP1 减仓已核实，剩 " + DoubleToString(current, VolumeDigits()) + " 手");
 }
 

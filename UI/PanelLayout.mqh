@@ -110,7 +110,14 @@ void CreatePanel()
    Button(Obj("CLOSE"), PANEL_X + 12, PANEL_Y + 488, 118, 22, "平掉持仓", C'70,54,28', clrWhite);
    Button(Obj("ADOPT"), PANEL_X + 138, PANEL_Y + 488, 118, 22, "接管持仓", C'36,64,96', clrWhite);
 
-   TextLabel(Obj("STATUS"), PANEL_X + 12, PANEL_Y + 516, g_status, clrSilver, 8);
+   Button(Obj("TRMODE"), PANEL_X + 12, PANEL_Y + 516, 118, 22, "新单 固定 TP2", C'40,48,64', clrWhite);
+   TextLabel(Obj("TRDETAIL"), PANEL_X + 138, PANEL_Y + 519, "", clrSilver, 9);
+   Button(Obj("TRSCOPE"), PANEL_X + 12, PANEL_Y + 544, 118, 22, "新单距离 >", C'36,64,96', clrWhite);
+   Button(Obj("TRDN"), PANEL_X + 138, PANEL_Y + 544, 24, 22, "-", C'40,48,64', clrWhite);
+   TextLabel(Obj("TRVALUE"), PANEL_X + 172, PANEL_Y + 546, "1.0R", clrGold, 9);
+   Button(Obj("TRUP"), PANEL_X + 232, PANEL_Y + 544, 24, 22, "+", C'40,48,64', clrWhite);
+
+   TextLabel(Obj("STATUS"), PANEL_X + 12, PANEL_Y + 572, g_status, clrSilver, 8);
    g_panelReady = true;
    ApplyPanelMode();
 }
@@ -123,7 +130,8 @@ void ApplyPanelMode()
       "L_EQ","V_EQ","L_MONEY","V_MONEY","L_SLCASH","V_SLCASH","L_SL","V_SL","L_DIST","V_DIST",
       "L_BUYLOT","V_BUYLOT","L_SELLLOT","V_SELLLOT","L_RR","V_RR","L_PENDRR","V_PENDRR",
       "L_PENDCASH","V_PENDCASH","L_SPREAD","V_SPREAD","RISK_DN","RISK_UP","R2","EXPIRY","CANCELTP",
-      "PARTIAL","BE","PCT_DN","V_PCT","PCT_UP","RESET","CLOSE","ADOPT"
+      "PARTIAL","BE","PCT_DN","V_PCT","PCT_UP","RESET","CLOSE","ADOPT",
+      "TRMODE","TRDETAIL","TRSCOPE","TRDN","TRVALUE","TRUP"
    };
 
    ObjectSetInteger(0, Obj("BG"), OBJPROP_YSIZE, PanelHeight());
@@ -166,7 +174,7 @@ void ApplyPanelMode()
       ObjectSetInteger(0, Obj("BUY"), OBJPROP_YSIZE, 32);
       ObjectSetInteger(0, Obj("SELL"), OBJPROP_YSIZE, 32);
       ObjectSetInteger(0, Obj("PENDING"), OBJPROP_YSIZE, 26);
-      MovePanelObject("STATUS", PANEL_X + 12, PANEL_Y + 516);
+      MovePanelObject("STATUS", PANEL_X + 12, PANEL_Y + 572);
    }
 }
 

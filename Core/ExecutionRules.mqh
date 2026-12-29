@@ -2,6 +2,17 @@
 #ifndef RM_CORE_EXECUTIONRULES_MQH
 #define RM_CORE_EXECUTIONRULES_MQH
 
+// 图表可能由 Bid 或 Last 生成，平仓时仍由交易层选取实际买卖价。
+bool TP1Touched(const bool buy, const double target, const double chartPrice)
+{
+   return target > 0 && chartPrice > 0 && (buy ? chartPrice >= target : chartPrice <= target);
+}
+
+bool TP1RetryReady(const double before, const double current, const double target, const bool sameSide)
+{
+   return sameSide && before == current && target >= 0 && target < current;
+}
+
 enum ExitDecision
 {
    EXIT_WAIT,       // 回执或持仓尚未更新，绝不能据此再发一次

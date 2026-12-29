@@ -13,17 +13,45 @@ string TicketKey(const ulong ticket, const string field)
    return "RM.T." + IntegerToString((long)ticket) + "." + field;
 }
 
+TrailMode PositionTrail(const ulong ticket)
+{
+   return (TrailMode)(int)GlobalVariableGet(TicketKey(ticket, "TRAIL"));
+}
+
+double PlannedBrokerTP(const bool partial, const double tp1, const double tp2)
+{
+   if(!partial)
+      return tp1;
+   return g_trailMode == FIXED_TP2 ? tp2 : 0.0;
+}
+
+bool ValidSecondTarget(const bool buy, const double tp1, const double tp2)
+{
+   return g_trailMode == TRAIL_TP2 || (tp2 > 0 && (buy ? tp2 > tp1 : tp2 < tp1));
+}
+
+bool SavePositionTrail(const ulong ticket, const TrailMode mode, const double distance, const double sl)
+{
+   double risk = MathAbs(PositionGetDouble(POSITION_PRICE_OPEN) - sl);
+   return GlobalVariableSet(TicketKey(ticket, "RISK"), sl > 0 ? risk : 0) != 0 &&
+          GlobalVariableSet(TicketKey(ticket, "TR"), distance) != 0 &&
+          GlobalVariableSet(TicketKey(ticket, "BEST"), 0) != 0 &&
+          GlobalVariableSet(TicketKey(ticket, "TRAIL"), mode) != 0;
+}
+
 // 市价单同样先按回执订单号暂存。最后写 PART，其他图表不会读到半份计划。
 bool RememberPendingOrder(const ulong order, const bool partial, const bool market = false)
 {
    if(order == 0)
       return false;
    bool saved = GlobalVariableSet(PendingOrderKey(order, "TP1"), NormalizePrice(g_tp1Price)) != 0 &&
-                GlobalVariableSet(PendingOrderKey(order, "TP2"), partial ? NormalizePrice(g_tp2Price) : 0.0) != 0 &&
+                GlobalVariableSet(PendingOrderKey(order, "TP2"), partial && g_trailMode != TRAIL_TP2 ? NormalizePrice(g_tp2Price) : 0.0) != 0 &&
                 GlobalVariableSet(PendingOrderKey(order, "PCT"), g_tp1ClosePercent) != 0 &&
                 GlobalVariableSet(PendingOrderKey(order, "BE"), g_moveBE ? 1.0 : 0.0) != 0 &&
                 GlobalVariableSet(PendingOrderKey(order, "ENTRY"), market ? 0.0 : NormalizePrice(g_entryPrice)) != 0 &&
                 GlobalVariableSet(PendingOrderKey(order, "SL"), NormalizePrice(g_slPrice)) != 0 &&
+                GlobalVariableSet(PendingOrderKey(order, "TRAIL"), partial ? g_trailMode : FIXED_TP2) != 0 &&
+                GlobalVariableSet(PendingOrderKey(order, "TR"), g_trailR) != 0 &&
                 GlobalVariableSet(PendingOrderKey(order, "PART"), partial ? 1.0 : 0.0) != 0;
    if(!saved)
       SetAlertStatus(TicketText(order) + " 已受理但计划保存失败，请核对，勿重复下单");
@@ -31,9 +59,13 @@ bool RememberPendingOrder(const ulong order, const bool partial, const bool mark
 }
 
 // 原生拖单由 MT5 直接发给服务器。只读取确认后的价格，绝不再发反向改单。
-// 只有入场、SL、TP2 确实等距平移，才把本地 TP1 平移相同距离。
-void SyncPendingTargets(const ulong order, const double entry, const double sl, const double tp)
+// 同一挂单的平移只处理一次。成交交接已经持有订单锁。
+void SyncPendingTargets(const ulong order, const double entry, const double sl, const double tp,
+                        const bool locked = false)
 {
+   TradeGuard orderGuard;
+   if(!locked && !orderGuard.Acquire(order))
+      return;
    if(!GlobalVariableCheck(PendingOrderKey(order, "PART")) ||
       !GlobalVariableCheck(PendingOrderKey(order, "TP1")) || entry <= 0.0)
       return;
@@ -41,21 +73,28 @@ void SyncPendingTargets(const ulong order, const double entry, const double sl, 
    double oldEntry = GlobalVariableGet(PendingOrderKey(order, "ENTRY"));
    double oldSL = GlobalVariableGet(PendingOrderKey(order, "SL"));
    double oldTP = GlobalVariableGet(PendingOrderKey(order, partial ? "TP2" : "TP1"));
-   if(entry == oldEntry && sl == oldSL && tp == oldTP)
+   bool trailing = GlobalVariableGet(PendingOrderKey(order, "TRAIL")) > 0;
+   if(trailing && entry == oldEntry && sl == oldSL)
+      return;
+   if(!trailing && entry == oldEntry && sl == oldSL && tp == oldTP)
       return;
 
    double delta = entry - oldEntry;
    double tolerance = TickSize() * 0.25;
-   if(partial && oldEntry > 0.0 && oldSL > 0.0 && oldTP > 0.0 && sl > 0.0 && tp > 0.0 &&
-      MathAbs(delta) > tolerance && MathAbs(sl - oldSL - delta) < tolerance && MathAbs(tp - oldTP - delta) < tolerance)
+   if(partial && oldEntry > 0.0 && oldSL > 0.0 && sl > 0.0 &&
+      MathAbs(delta) > tolerance && MathAbs(sl - oldSL - delta) < tolerance &&
+      (trailing || (oldTP > 0 && tp > 0 && MathAbs(tp - oldTP - delta) < tolerance)))
    {
       double tp1 = GlobalVariableGet(PendingOrderKey(order, "TP1"));
       if(tp1 > 0.0)
          GlobalVariableSet(PendingOrderKey(order, "TP1"), NormalizePrice(tp1 + delta));
+      if(trailing && oldTP > 0)
+         GlobalVariableSet(PendingOrderKey(order, "TP2"), NormalizePrice(oldTP + delta));
    }
    GlobalVariableSet(PendingOrderKey(order, "ENTRY"), entry);
    GlobalVariableSet(PendingOrderKey(order, "SL"), sl);
-   GlobalVariableSet(PendingOrderKey(order, partial ? "TP2" : "TP1"), tp);
+   if(!trailing)
+      GlobalVariableSet(PendingOrderKey(order, partial ? "TP2" : "TP1"), tp);
    Print("RiskManager: ", TicketText(order), " 同步挂单 入场=", entry, " SL=", sl,
          " TP1=", GlobalVariableGet(PendingOrderKey(order, "TP1")), " 服务器TP=", tp);
 }
@@ -69,13 +108,19 @@ void CopyPendingToPosition(const ulong order, const ulong ticket, const ulong id
       (ulong)PositionGetInteger(POSITION_IDENTIFIER) != ident || TradeArmed(ticket) ||
       !GlobalVariableCheck(PendingOrderKey(order, "TP1")) || !GlobalVariableCheck(PendingOrderKey(order, "PART")))
       return;
+   TradeGuard orderGuard;
+   if(order != ticket && !orderGuard.Acquire(order))
+      return;
    // 改单后立即成交时可能来不及刷新图表。按最终订单价格补同步，不用滑点后的成交价推算。
    if(GlobalVariableGet(PendingOrderKey(order, "ENTRY")) > 0.0 &&
       HistoryOrderSelect(order) && HistoryOrderGetInteger(order, ORDER_STATE) == ORDER_STATE_FILLED &&
       HistoryOrderGetString(order, ORDER_SYMBOL) == _Symbol && HistoryOrderGetInteger(order, ORDER_MAGIC) == (long)InpMagic)
       SyncPendingTargets(order, HistoryOrderGetDouble(order, ORDER_PRICE_OPEN),
-                         HistoryOrderGetDouble(order, ORDER_SL), HistoryOrderGetDouble(order, ORDER_TP));
-   if(GlobalVariableSet(TicketKey(ticket, "TP1"), GlobalVariableGet(PendingOrderKey(order, "TP1"))) == 0 ||
+                         HistoryOrderGetDouble(order, ORDER_SL), HistoryOrderGetDouble(order, ORDER_TP), true);
+   TrailMode mode = (TrailMode)(int)GlobalVariableGet(PendingOrderKey(order, "TRAIL"));
+   if(!SavePositionTrail(ticket, mode, GlobalVariableGet(PendingOrderKey(order, "TR")),
+                         GlobalVariableGet(PendingOrderKey(order, "SL"))) ||
+      GlobalVariableSet(TicketKey(ticket, "TP1"), GlobalVariableGet(PendingOrderKey(order, "TP1"))) == 0 ||
       GlobalVariableSet(TicketKey(ticket, "TP2"), GlobalVariableGet(PendingOrderKey(order, "TP2"))) == 0 ||
       GlobalVariableSet(TicketKey(ticket, "PCT"), GlobalVariableGet(PendingOrderKey(order, "PCT"))) == 0 ||
       GlobalVariableSet(TicketKey(ticket, "BE"), GlobalVariableGet(PendingOrderKey(order, "BE"))) == 0 ||
@@ -90,6 +135,8 @@ void ForgetPendingOrder(const ulong order)
 {
    if(order == 0)
       return;
+   GlobalVariableDel(PendingOrderKey(order, "TRAIL"));
+   GlobalVariableDel(PendingOrderKey(order, "TR"));
    GlobalVariableDel(PendingOrderKey(order, "TP1"));
    GlobalVariableDel(PendingOrderKey(order, "TP2"));
    GlobalVariableDel(PendingOrderKey(order, "PCT"));
@@ -101,16 +148,24 @@ void ForgetPendingOrder(const ulong order)
 
 // 开仓成功后，把这张单当时的止盈设置记下来。
 // 接管或开仓后，拖线会再通过 ApplyLinesToManagedPositions() 同步到这些持仓。
-void RememberTrade(const ulong ticket, const bool partial)
+bool RememberTrade(const ulong ticket, const bool partial)
 {
    if(ticket == 0)
-      return;
+      return false;
+   if(!SavePositionTrail(ticket, partial ? g_trailMode : FIXED_TP2, g_trailR, g_slPrice))
+   {
+      SetAlertStatus(TicketText(ticket) + " 滑动计划保存失败");
+      return false;
+   }
+   // 手工接管时，该单开仓后、接管前的旧报价不属于新计划。
+   GlobalVariableSet(TicketKey(ticket, "TSCAN"), (double)SymbolInfoInteger(_Symbol, SYMBOL_TIME_MSC) + 1);
    GlobalVariableSet(TicketKey(ticket, "TP1"), NormalizePrice(g_tp1Price));
-   GlobalVariableSet(TicketKey(ticket, "TP2"), partial ? NormalizePrice(g_tp2Price) : 0.0);
+   GlobalVariableSet(TicketKey(ticket, "TP2"), partial && g_trailMode != TRAIL_TP2 ? NormalizePrice(g_tp2Price) : 0.0);
    GlobalVariableSet(TicketKey(ticket, "PCT"), g_tp1ClosePercent);
    GlobalVariableSet(TicketKey(ticket, "BE"), g_moveBE ? 1.0 : 0.0);
    GlobalVariableSet(TicketKey(ticket, "PART"), partial ? 1.0 : 0.0);
    GlobalVariableSet(TicketKey(ticket, "DONE"), 0.0);
+   return true;
 }
 
 // 记录不全时只告警，不拿当前图表的价格猜这笔持仓的止盈目标。
@@ -127,6 +182,11 @@ bool TradeArmed(const ulong ticket)
 // 持仓结束后，删掉这张单留下的记录。
 void ForgetTrade(const ulong ticket)
 {
+   GlobalVariableDel(TicketKey(ticket, "TRAIL"));
+   GlobalVariableDel(TicketKey(ticket, "TR"));
+   GlobalVariableDel(TicketKey(ticket, "RISK"));
+   GlobalVariableDel(TicketKey(ticket, "BEST"));
+   GlobalVariableDel(TicketKey(ticket, "TRTRY"));
    GlobalVariableDel(TicketKey(ticket, "TP1"));
    GlobalVariableDel(TicketKey(ticket, "TP2"));
    GlobalVariableDel(TicketKey(ticket, "PCT"));
@@ -135,6 +195,7 @@ void ForgetTrade(const ulong ticket)
    GlobalVariableDel(TicketKey(ticket, "DONE"));
    GlobalVariableDel(TicketKey(ticket, "TAKE"));
    GlobalVariableDel(TicketKey(ticket, "TP1RETRY"));
+   GlobalVariableDel(TicketKey(ticket, "TSCAN"));
    GlobalVariableDel(TicketKey(ticket, "XCOOL"));
    ClearExit(ticket);
 }

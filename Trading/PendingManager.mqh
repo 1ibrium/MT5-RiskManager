@@ -143,7 +143,7 @@ void PlacePending()
       return;
    }
    bool partial = UsePartialTP(lots);
-   double brokerTP = partial ? tp2 : tp1;
+   double brokerTP = PlannedBrokerTP(partial, tp1, tp2);
    if(tp1 <= 0.0)
    {
       SetStatus("请先设置有效的 TP1");
@@ -159,7 +159,7 @@ void PlacePending()
       SetStatus(isBuy ? "做多挂单时 TP1 必须高于入场价" : "做空挂单时 TP1 必须低于入场价");
       return;
    }
-   if(partial && tp2 > 0.0 && (isBuy ? tp2 <= tp1 : tp2 >= tp1))
+   if(partial && !ValidSecondTarget(isBuy, tp1, tp2))
    {
       SetStatus(isBuy ? "做多时 TP2 应高于 TP1" : "做空时 TP2 应低于 TP1");
       return;
@@ -188,7 +188,7 @@ void PlacePending()
 
 //+------------------------------------------------------------------+
 //| 挂单还没成交，价格却先走到这张单当初记下的止盈，就撤单。           |
-//| 多单看 Bid，空单看 Ask，和持仓碰到 TP1 的判断保持一致。             |
+//| 未成交挂单的撤单规则保持按可平仓侧报价判断。             |
 //+------------------------------------------------------------------+
 void ManagePendingOrders()
 {

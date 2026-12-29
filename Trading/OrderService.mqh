@@ -120,7 +120,7 @@ bool SendPendingChange(const PendingView &p, const string tag)
    req.type = p.type;
    req.price = p.entry;
    req.sl = p.sl;
-   req.tp = p.tp;
+   req.tp = p.serverTP;
    req.type_time = p.timeType;
    req.expiration = p.expiry;
    req.type_filling = ORDER_FILLING_RETURN;

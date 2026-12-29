@@ -2,6 +2,49 @@
 #ifndef RM_TRADING_TAKEPROFIT_MQH
 #define RM_TRADING_TAKEPROFIT_MQH
 
+long g_tp1StartMsc = 0;
+
+// 先看当前报价，再补查事件合并或处理其他持仓期间经过的逐笔报价。
+// 调用方持有票号锁。启动时已有的仓位从本次监控起点开始，不追溯安装前行情。
+bool ChartTouchedTP1(const ulong ticket, const bool buy, const double target, const MqlTick &latest)
+{
+   if(g_tp1StartMsc <= 0)
+      g_tp1StartMsc = latest.time_msc;
+   bool useLast = TP1UsesLast();
+   double price = useLast ? latest.last : latest.bid;
+   if(TP1Touched(buy, target, price))
+      return true;
+
+   string key = TicketKey(ticket, "TSCAN");
+   long from = (long)GlobalVariableGet(key);
+   long opened = PositionGetInteger(POSITION_TIME_MSC);
+   if(from < opened)
+      from = opened;
+   if(from < g_tp1StartMsc)
+      from = g_tp1StartMsc + 1;
+   if(from <= 0 || latest.time_msc <= from)
+      return false;
+
+   MqlTick ticks[];
+   ResetLastError();
+   int count = CopyTicksRange(_Symbol, ticks, COPY_TICKS_ALL, (ulong)from, (ulong)latest.time_msc);
+   int error = GetLastError();
+   for(int i = 0; i < count; i++)
+   {
+      double observed = useLast ? ticks[i].last : ticks[i].bid;
+      if(!TP1Touched(buy, target, observed))
+         continue;
+      Print("RiskManager: [TP1] ", TicketText(ticket), " 逐笔触价=", observed,
+            " 报价时间毫秒=", ticks[i].time_msc, " 目标=", target);
+      return true;
+   }
+   if(count > 0 && error == 0)
+      GlobalVariableSet(key, (double)latest.time_msc);
+   else
+      SetAlertStatus(TicketText(ticket) + " TP1 逐笔报价不完整，继续检查");
+   return false;
+}
+
 // 拆不开时必须用该持仓自己的 TP1，不能把 TP2 当作备用全平价。
 // 实际成交量可能少于申请量，或在 TP1 前被手动减仓。只用这笔持仓自己的 TP1。
 // 未到价先改服务器止盈；若到价时还没改成功，才尝试按当前剩余手数全平。
@@ -33,6 +76,7 @@ void UseFullTP1(const ulong ticket, const double tp1, const bool hit)
          return;  // 等服务器确认，不能提前停止监控。
    }
    GlobalVariableDel(retryKey);
+   GlobalVariableSet(TicketKey(ticket, "TRAIL"), FIXED_TP2);
    GlobalVariableSet(TicketKey(ticket, "PART"), 0.0);
    GlobalVariableSet(TicketKey(ticket, "TP2"), 0.0);
    SetStatus(TicketText(ticket) + " 无法拆分，服务器 TP1 全平 " + DoubleToString(tp1, _Digits));
@@ -67,6 +111,8 @@ void ManageOpenTrades(const string source = "tick")
          continue;
       bool partial = (GlobalVariableGet(TicketKey(ticket, "PART")) > 0.5);
       bool done    = (GlobalVariableGet(TicketKey(ticket, "DONE")) > 0.5);
+      if(partial)
+         ManageTrailingStop(ticket);
       if(!partial || done)
       {
          TraceTP1(ticket, source, done ? "已执行" : "整单止盈", GlobalVariableGet(TicketKey(ticket, "TP1")), 0, 0, 0);
@@ -84,9 +130,11 @@ void ManageOpenTrades(const string source = "tick")
          continue;
       double pct = GlobalVariableGet(TicketKey(ticket, "PCT"));
       ENUM_POSITION_TYPE ptype = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
-      double bid = BidPrice();
-      double ask = AskPrice();
-      // 多单看 Bid 有没有涨到 TP1；空单看 Ask 有没有跌到 TP1。
+      MqlTick latest = {};
+      if(!SymbolInfoTick(_Symbol, latest) || latest.time_msc <= 0)
+         continue;
+      double bid = latest.bid;
+      double ask = latest.ask;
       // TP1 必须在开仓价的盈利一侧，避免被拖到错误一侧后立刻误平仓。
       double openPrice = PositionGetDouble(POSITION_PRICE_OPEN);
       bool isBuy = (ptype == POSITION_TYPE_BUY);
@@ -101,7 +149,6 @@ void ManageOpenTrades(const string source = "tick")
          TraceTP1(ticket, source, "报价无效", tp1, bid, ask, 0);
          continue;
       }
-      bool hit = isBuy ? bid >= tp1 : ask <= tp1;
       double volume = PositionGetDouble(POSITION_VOLUME);
       if(volume <= 0.0 || SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN) <= 0.0
          || SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP) <= 0.0 || SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX) <= 0.0)
@@ -113,10 +160,12 @@ void ManageOpenTrades(const string source = "tick")
       double closeVol = PartialCloseLots(volume, pct);
       if(closeVol <= 0.0)
       {
+         bool hit = isBuy ? bid >= tp1 : ask <= tp1;
          TraceTP1(ticket, source, hit ? "触发全平" : "无法拆分", tp1, bid, ask, volume);
          UseFullTP1(ticket, tp1, hit);
          continue;
       }
+      bool hit = ChartTouchedTP1(ticket, isBuy, tp1, latest);
       TraceTP1(ticket, source, hit ? "触发部分平仓" : "等待", tp1, bid, ask, closeVol);
       if(!hit)
          continue;

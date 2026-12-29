@@ -95,6 +95,8 @@ bool HandleVisible(const TradeLineId id)
 {
    if(id == RM_LINE_ENTRY)
       return !g_entryLocked;
+   if(id == RM_LINE_TP2 && !ShowSecondTarget())
+      return false;
    if(g_pending.ticket == 0)
       return true;
    if(id == RM_LINE_SL)

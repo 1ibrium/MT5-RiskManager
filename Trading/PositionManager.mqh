@@ -50,13 +50,13 @@ bool PlaceOrder(const bool isBuy)
       return false;
    }
    bool partial = UsePartialTP(lots);
-   double brokerTP = partial ? tp2 : tp1;
+   double brokerTP = PlannedBrokerTP(partial, tp1, tp2);
    if(tp1 <= 0.0 || (isBuy ? tp1 <= ask : tp1 >= bid))
    {
       SetStatus(isBuy ? "做多时 TP1 必须高于现价" : "做空时 TP1 必须低于现价且大于零");
       return false;
    }
-   if(partial && tp2 > 0.0 && (isBuy ? tp2 <= tp1 : tp2 >= tp1))
+   if(partial && !ValidSecondTarget(isBuy, tp1, tp2))
    {
       SetStatus(isBuy ? "做多时 TP2 应高于 TP1" : "做空时 TP2 应低于 TP1");
       return false;
@@ -144,9 +144,17 @@ void AdoptExistingPositions()
       double tp1 = NormalizePrice(g_tp1Price);
       double tp2 = NormalizePrice(g_tp2Price);
       bool partial = UsePartialTP(PositionGetDouble(POSITION_VOLUME));
-      double brokerTP = partial ? tp2 : tp1;
+      double brokerTP = PlannedBrokerTP(partial, tp1, tp2);
       string stopReason = "";
 
+      double open = PositionGetDouble(POSITION_PRICE_OPEN);
+      bool invalidTrail = g_trailMode != FIXED_TP2 &&
+                          (sl <= 0 || MathAbs(open - sl) < TickSize() * 0.5 || (isBuy ? tp1 <= open : tp1 >= open));
+      if(partial && (!ValidSecondTarget(isBuy, tp1, tp2) || invalidTrail))
+      {
+         failed++;
+         continue;
+      }
       if(tp1 <= 0.0 || !CheckStops(isBuy, sl, brokerTP, stopReason))
       {
          failed++;
@@ -154,7 +162,7 @@ void AdoptExistingPositions()
          continue;
       }
       // 补记已经在管理中的单时，TP1 可能已经打到，不能再按“必须离开现价”拒绝。
-      if(!repairingManaged && partial && ((isBuy && tp1 <= BidPrice()) || (!isBuy && tp1 >= AskPrice())))
+      if(!repairingManaged && partial && TP1Touched(isBuy, tp1, TP1ChartPrice()))
       {
          failed++;
          SetStatus(isBuy ? "做多时 TP1 必须高于现价" : "做空时 TP1 必须低于现价");
@@ -167,7 +175,11 @@ void AdoptExistingPositions()
          continue;
       }
 
-      RememberTrade(ticket, partial);
+      if(!RememberTrade(ticket, partial))
+      {
+         failed++;
+         continue;
+      }
       if(g_partialEnable && !partial)
          Print("RiskManager: 持仓 ", TicketText(ticket), " 无法拆分，TP1 全平 ", brokerTP);
       if(PositionGetInteger(POSITION_MAGIC) != (long)InpMagic)
@@ -212,6 +224,9 @@ void ApplyLinesToManagedPositions(const string changedLine)
    }
    bool partial = GlobalVariableGet(TicketKey(ticket, "PART")) > 0.5;
    bool done = GlobalVariableGet(TicketKey(ticket, "DONE")) > 0.5;
+   TrailMode mode = PositionTrail(ticket);
+   if(moveTP2 && (mode == TRAIL_TP2 || (mode == TRAIL_TP3 && GlobalVariableGet(TicketKey(ticket, "BEST")) > 0)))
+      return;
    if((moveTP2 && !partial) || (moveTP1 && done))
       return;
    if(!moveSL && partial && !done &&
@@ -225,17 +240,19 @@ void ApplyLinesToManagedPositions(const string changedLine)
    double sl = moveSL ? NormalizePrice(g_slPrice) : PositionGetDouble(POSITION_SL);
    double tp1 = moveTP1 ? NormalizePrice(g_tp1Price) : GlobalVariableGet(TicketKey(ticket, "TP1"));
    double tp = moveTP2 ? NormalizePrice(g_tp2Price) : PositionGetDouble(POSITION_TP);
+   if(moveTP1 && mode == TRAIL_TP3)
+      tp = GlobalVariableGet(TicketKey(ticket, "TP2"));
    if(moveTP1 && !partial)
       tp = tp1;
    double open = PositionGetDouble(POSITION_PRICE_OPEN);
    string reason = "";
    if((moveSL && sl <= 0.0) || (moveTP2 && tp <= 0.0) || (moveTP1 && tp1 <= 0.0))
       reason = "价格无效";
-   else if(moveTP1 && partial && (isBuy ? (tp1 <= open || tp1 <= BidPrice()) : (tp1 >= open || tp1 >= AskPrice())))
+   else if(moveTP1 && partial && ((isBuy ? tp1 <= open : tp1 >= open) || TP1Touched(isBuy, tp1, TP1ChartPrice())))
       reason = "TP1 必须在开仓价和现价的盈利一侧";
-   else if(!moveSL && partial && !done && tp > 0.0 && (isBuy ? tp <= tp1 : tp >= tp1))
+   else if(!moveSL && partial && (!done || mode == TRAIL_TP3) && tp > 0.0 && (isBuy ? tp <= tp1 : tp >= tp1))
       reason = "TP2 必须比 TP1 更远";
-   bool localOnly = moveTP1 && partial;
+   bool localOnly = (moveTP1 && partial) || (moveTP2 && mode == TRAIL_TP3);
    if(reason != "" || (!localOnly && !CheckStops(isBuy, sl, tp, reason)))
    {
       SetStatus(TicketText(ticket) + " 未同步：" + reason);
@@ -247,7 +264,11 @@ void ApplyLinesToManagedPositions(const string changedLine)
       return;
    }
    if(moveTP1)
+   {
+      // 新目标只从本次改价后生效，之前的报价不能触发它。
+      GlobalVariableSet(TicketKey(ticket, "TSCAN"), (double)SymbolInfoInteger(_Symbol, SYMBOL_TIME_MSC) + 1);
       GlobalVariableSet(TicketKey(ticket, "TP1"), tp1);
+   }
    if(moveTP2)
       GlobalVariableSet(TicketKey(ticket, "TP2"), tp);
    Print("RiskManager: ", TicketText(ticket), " 拖动 ", changedLine, " = ",

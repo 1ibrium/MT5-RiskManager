@@ -49,6 +49,8 @@ void SaveState()
    GlobalVariableSet(ChartKey("TP2"), g_tp2Price);
    GlobalVariableSet(ChartKey("ENTRY"), g_entryPrice);
    GlobalVariableSet(ChartKey("PARTIAL"), g_partialEnable ? 1.0 : 0.0);
+   GlobalVariableSet(ChartKey("TRAIL"), g_trailMode);
+   GlobalVariableSet(ChartKey("TR"), g_trailR);
    GlobalVariableSet(ChartKey("PCT"), g_tp1ClosePercent);
    GlobalVariableSet(ChartKey("BE"), g_moveBE ? 1.0 : 0.0);
    GlobalVariableSet(ChartKey("EXPIRY"), g_pendingExpiry);
@@ -72,6 +74,10 @@ void LoadState()
       g_riskPercent = ClampRisk(GlobalVariableGet(ChartKey("RISK")));
    if(GlobalVariableCheck(ChartKey("PARTIAL")))
       g_partialEnable = (GlobalVariableGet(ChartKey("PARTIAL")) > 0.5);
+   int mode = (int)GlobalVariableGet(ChartKey("TRAIL"));
+   g_trailMode = mode == TRAIL_TP2 || mode == TRAIL_TP3 ? (TrailMode)mode : FIXED_TP2;
+   double distance = GlobalVariableGet(ChartKey("TR"));
+   g_trailR = distance >= 0.1 && distance <= 99.9 ? distance : 1.0;
    if(GlobalVariableCheck(ChartKey("PCT")))
       g_tp1ClosePercent = ClampPercent(GlobalVariableGet(ChartKey("PCT")));
    if(GlobalVariableCheck(ChartKey("BE")))

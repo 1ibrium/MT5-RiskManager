@@ -157,6 +157,9 @@ void UpdatePanel()
       marketRr2 = rrSell2;
       rrText = "空  " + (rrSell1 > 0.0 ? DoubleToString(rrSell1, 2) : "--") + " / " + (rrSell2 > 0.0 ? DoubleToString(rrSell2, 2) : "--");
    }
+   bool second = ShowSecondTarget();
+   if(!second && StringFind(rrText, " / ") >= 0)
+      rrText = StringSubstr(rrText, 0, StringFind(rrText, " / ")) + " / 滑动";
    SetLabel(Obj("V_RR"), rrText);
 
    bool pendingBuySide = (!g_entryLocked && g_slPrice > 0.0 && g_entryPrice > 0.0 && g_slPrice < g_entryPrice);
@@ -178,11 +181,13 @@ void UpdatePanel()
          pendingRr2 = RewardRisk(false, g_entryPrice, g_slPrice, g_tp2Price);
       pendingRrText = "空  " + (pendingRr1 > 0.0 ? DoubleToString(pendingRr1, 2) : "--") + " / " + (pendingRr2 > 0.0 ? DoubleToString(pendingRr2, 2) : "--");
    }
+   if(!second && StringFind(pendingRrText, " / ") >= 0)
+      pendingRrText = StringSubstr(pendingRrText, 0, StringFind(pendingRrText, " / ")) + " / 滑动";
    SetLabel(Obj("V_PENDRR"), pendingRrText);
    UpdatePendingStopCash();
 
    string tp1Text = "TP1  市" + (marketRr1 > 0.0 ? DoubleToString(marketRr1, 2) + "R" : "--");
-   string tp2Text = "TP2  市" + (marketRr2 > 0.0 ? DoubleToString(marketRr2, 2) + "R" : "--");
+   string tp2Text = (ChartTrailMode() == TRAIL_TP3 ? "TP3启动  市" : "TP2  市") + (marketRr2 > 0.0 ? DoubleToString(marketRr2, 2) + "R" : "--");
    if(pendingBuySide || pendingSellSide)
    {
       tp1Text += " 挂" + (pendingRr1 > 0.0 ? DoubleToString(pendingRr1, 2) + "R" : "--");
@@ -199,6 +204,7 @@ void UpdatePanel()
    ObjectSetString(0, Obj("PARTIAL"), OBJPROP_TEXT, g_partialEnable ? "部分止盈: 开" : "部分止盈: 关");
    ObjectSetInteger(0, Obj("PARTIAL"), OBJPROP_BGCOLOR, g_partialEnable ? C'24,96,72' : C'40,48,64');
    UpdateBreakEvenButton();
+   UpdateTrailControls();
    SetLabel(Obj("V_PCT"), "TP1 平 " + DoubleToString(g_tp1ClosePercent, 0) + "%");
    SetLabel(Obj("STATUS"), g_status, g_statusAlert ? clrTomato : clrSilver);
 

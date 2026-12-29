@@ -1,5 +1,6 @@
 ﻿// 只测试执行决策，不调用交易接口，不读写终端全局变量。
 #include "..\Core\ExecutionRules.mqh"
+#include "..\Core\TrailRules.mqh"
 
 int checks = 0;
 int failures = 0;
@@ -15,6 +16,31 @@ void Check(const string scenario, const bool ok)
 
 void OnStart()
 {
+   Check("原油空单 Bid 触线，Ask 仍高于目标", TP1Touched(false, 80.78, 80.78));
+   Check("空单未到", !TP1Touched(false, 80.78, 80.79));
+   Check("空单跳过目标", TP1Touched(false, 80.78, 80.75));
+   Check("多单触线", TP1Touched(true, 80.78, 80.78));
+   Check("多单未到", !TP1Touched(true, 80.78, 80.77));
+   Check("多单跳过目标", TP1Touched(true, 80.78, 80.82));
+   Check("零报价不触发", !TP1Touched(false, 80.78, 0));
+   Check("拒单后仍留原目标", TP1RetryReady(0.14, 0.14, 0.07, true));
+   Check("拒单后手数已变", !TP1RetryReady(0.14, 0.12, 0.07, true));
+   Check("拒单后反向", !TP1RetryReady(0.14, 0.14, 0.07, false));
+   Check("TP2 减仓即跟踪", TrailBest(true, 0, 105, 0) == 105);
+   Check("TP3 多单等待", TrailBest(true, 0, 109, 110) == 0);
+   Check("TP3 空单等待", TrailBest(false, 0, 91, 90) == 0);
+   Check("多单触发", TrailBest(true, 0, 110, 110) == 110);
+   Check("空单穿越", TrailBest(false, 0, 89, 90) == 89);
+   Check("多单回撤", TrailBest(true, 111, 108, 110) == 111);
+   Check("空单回撤", TrailBest(false, 88, 94, 90) == 88);
+   Check("多单距离", TrailStop(true, 110, 109, 4, 100, 1, 0.25) == 106);
+   Check("空单距离", TrailStop(false, 90, 91, 3, 100, 1, 0.25) == 93);
+   Check("多单不放宽", TrailStop(true, 110, 109, 6, 105, 1, 0.25) == 0);
+   Check("空单不放宽", TrailStop(false, 90, 91, 6, 95, 1, 0.25) == 0);
+   Check("最小距离", TrailStop(true, 110, 108, 1, 100, 2, 0.25) == 106);
+   Check("跳动对齐", TrailStop(false, 90, 90, 1.1, 100, 0, 0.25) == 91.25);
+   Check("无效R", TrailStop(true, 110, 110, 0, 100, 1, 0.25) == 0);
+
    // 初始 0.20，想留 0.10。即使回执说成功，也要等订单结束且实际余量匹配。
    Check("订单尚未结束", CheckExitVolume(0.20, 0.10, 0.14, 0.06, false, 0.01) == EXIT_WAIT);
    Check("持仓尚未更新", CheckExitVolume(0.20, 0.10, 0.20, 0.10, true, 0.01) == EXIT_WAIT);
