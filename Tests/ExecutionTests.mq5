@@ -15,6 +15,16 @@ void Check(const string scenario, const bool ok)
 
 void OnStart()
 {
+   Check("原油空单 Bid 触线，Ask 仍高于目标", TP1Touched(false, 80.78, 80.78));
+   Check("空单未到", !TP1Touched(false, 80.78, 80.79));
+   Check("空单跳过目标", TP1Touched(false, 80.78, 80.75));
+   Check("多单触线", TP1Touched(true, 80.78, 80.78));
+   Check("多单未到", !TP1Touched(true, 80.78, 80.77));
+   Check("多单跳过目标", TP1Touched(true, 80.78, 80.82));
+   Check("零报价不触发", !TP1Touched(false, 80.78, 0));
+   Check("拒单后仍留原目标", TP1RetryReady(0.14, 0.14, 0.07, true));
+   Check("拒单后手数已变", !TP1RetryReady(0.14, 0.12, 0.07, true));
+   Check("拒单后反向", !TP1RetryReady(0.14, 0.14, 0.07, false));
    // 初始 0.20，想留 0.10。即使回执说成功，也要等订单结束且实际余量匹配。
    Check("订单尚未结束", CheckExitVolume(0.20, 0.10, 0.14, 0.06, false, 0.01) == EXIT_WAIT);
    Check("持仓尚未更新", CheckExitVolume(0.20, 0.10, 0.20, 0.10, true, 0.01) == EXIT_WAIT);

@@ -9,7 +9,7 @@
 1. **点击挂单**：[ChartEvents](UI/ChartEvents.mqh) 的 `HandleClick` 调用 [PendingManager](Trading/PendingManager.mqh) 的 `PlacePending`。它读取图表、检查挂单方向和价格、计算手数，决定能否部分止盈。
 2. **挂到服务器**：[OrderService](Trading/OrderService.mqh) 发送挂单，服务器持有 SL 和 TP2。[TradeRecords](Trading/TradeRecords.mqh) 的 `RememberPendingOrder` 另存本地 TP1、平仓比例和保本开关。此时服务器并不知道需要在 TP1 减仓。
 3. **挂单成交**：`OnTradeTransaction` 把事件交给 [TradeEvents](Trading/TradeEvents.mqh)。`CopyPendingToPosition` 将挂单计划转交给持仓。订单号、持仓识别号和持仓票号不一定相同，不能按图表最后显示的价格补记录。
-4. **检查 TP1**：每次报价或定时器事件进入 `RunCycle`。先由 [TakeProfit](Trading/TakeProfit.mqh) 检查持仓，再检查未成交挂单是否应撤销，最后刷新面板。多单看 Bid，空单看 Ask。定时器读取最新报价，不回放错过的历史价格。
+4. **检查 TP1**：每次报价或定时器事件进入 `RunCycle`。先由 [TakeProfit](Trading/TakeProfit.mqh) 检查持仓，再检查未成交挂单是否应撤销，最后刷新面板。部分减仓按图表 Bid 或 Last 触发，按持仓号补查监控期间经过的逐笔报价。
 5. **减仓和保本**：[VolumeMath](Core/VolumeMath.mqh) 算出平 0.01 手、留 0.02 手。`CloseVolume` 返回成功仅代表请求受理。[ExitExecution](Trading/ExitExecution.mqh) 通过成交明细与实际余量核实目标后，才标记 `DONE` 并调用 [BreakEven](Trading/BreakEven.mqh) 的 `MoveStopToBreakEven`。保本修改失败也不能再平一次。
 
 如果拆不开，`SplitLots` 返回 0，表示**不发部分平仓请求**。新单直接使用 TP1 作为服务器止盈；成交量变化导致无法再拆分的持仓由 `UseFullTP1` 处理。
@@ -19,7 +19,7 @@
 - `ReceiptOrder` 核对 `result.order` 与 `result.deal` 对应的订单号。市价单和挂单都先按回执订单号保存 `RM.O` 计划，成交后按 `DEAL_POSITION_ID` 找到持仓。恢复路径只查与这笔持仓匹配的入场成交，不按时间选择「最新一单」。
 - [TradeGuard](Trading/TradeGuard.mqh) 使用 MT5 终端临时变量和原子条件写入。持仓处理、记录交接、接管和改线共用同一把锁；作用域结束时释放。它只约束同一终端内使用此协议的实例。
 - 发出 TP1 请求前，先持久化 `XBASE`（本次发送前手数）、`XGOAL`（原定余量）、`XTIME`、`XRETRY` 和 `XREF`（平仓订单号，0 表示未确认）。重新加载后先核对未决请求，不再走普通触发路径。
-- `ReadExitFills` 只汇总同一平仓订单与持仓识别号的出场成交。订单结束后还需核对成交合计和订单执行量；[ExecutionRules](Core/ExecutionRules.mqh) 再判断成交与持仓变化是否一致。只有确认的短成交才允许到价补一次差额。未知结果保留记录并告警，不按超时时间自动解锁。
+- `ReadExitFills` 只汇总同一平仓订单与持仓识别号的出场成交。订单结束后还需核对成交合计和订单执行量；[ExecutionRules](Core/ExecutionRules.mqh) 再判断成交与持仓变化是否一致。确认短成交后按原目标补一次差额。XREF 为 -1 表示已明确拒单且无成交号或订单号，冷却后核对方向和手数再重试。未知结果保留记录并告警，不按超时时间自动解锁。
 
 ## 想改某项功能，先看哪里？
 

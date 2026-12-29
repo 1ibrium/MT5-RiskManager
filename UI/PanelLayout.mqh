@@ -50,7 +50,7 @@ void CreatePanel()
 {
    RectLabel(Obj("BG"), PANEL_X, PANEL_Y, PANEL_W, PANEL_H, C'18,22,30', C'70,82,104');
    ObjectSetString(0, Obj("BG"), OBJPROP_TEXT, "Risk Manager 面板");
-   TextLabel(Obj("TITLE"), PANEL_X + 12, PANEL_Y + 7, "RISK MANAGER v" + RM_VERSION, clrWhite, 9);
+   TextLabel(Obj("TITLE"), PANEL_X + 12, PANEL_Y + 7, "RM v" + RM_VERSION + " TP1 触价", clrWhite, 9);
    Button(Obj("FOLD"), PANEL_X + 158, PANEL_Y + 6, 46, 18, "收起", C'40,48,64', clrWhite);
    Button(Obj("EXIT"), PANEL_X + 210, PANEL_Y + 6, 46, 18, "关闭", C'70,54,28', clrWhite);
 

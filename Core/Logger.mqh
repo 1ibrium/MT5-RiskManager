@@ -35,12 +35,12 @@ void SetAlertStatus(const string text)
    SetStatusLevel(text, true);
 }
 
-// 每个图表、每张持仓独立统计。只记录 EA 真正检查过的报价，不用历史价格补触发。
+// 每个图表、每张持仓独立统计。采样统计与逐笔触价记录分开。
 struct TP1Trace
 {
    ulong ticket, lastCheck, lastLog, maxGap;
    string state;
-   double target, highBid, lowAsk;
+   double target, highBid, lowBid, lowAsk;
    int samples;
    bool seen;
 };
@@ -71,6 +71,8 @@ void TraceTP1(const ulong ticket, const string source, const string state, const
    {
       if(g_tp1Traces[i].samples == 0 || bid > g_tp1Traces[i].highBid)
          g_tp1Traces[i].highBid = bid;
+      if(g_tp1Traces[i].samples == 0 || bid < g_tp1Traces[i].lowBid)
+         g_tp1Traces[i].lowBid = bid;
       if(g_tp1Traces[i].samples == 0 || ask < g_tp1Traces[i].lowAsk)
          g_tp1Traces[i].lowAsk = ask;
       g_tp1Traces[i].samples++;
@@ -83,12 +85,12 @@ void TraceTP1(const ulong ticket, const string source, const string state, const
    if(!PositionSelectByTicket(ticket))
       return;
    Print("RiskManager: [TP1] ", TicketText(ticket), " ", state, " chart=", ChartID(), " 来源=", source,
-         " 方向=", (PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY ? "BUY/Bid" : "SELL/Ask"),
+         " 方向=", (PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY ? "BUY" : "SELL"), " 图表=", TP1UsesLast() ? "Last" : "Bid",
          " TP1=", target, " Bid=", bid, " Ask=", ask, " 报价时间毫秒=", SymbolInfoInteger(_Symbol, SYMBOL_TIME_MSC),
          " 持仓=", PositionGetDouble(POSITION_VOLUME), " 拟平=", closeLots,
          " PART=", GlobalVariableGet(TicketKey(ticket, "PART")), " DONE=", GlobalVariableGet(TicketKey(ticket, "DONE")),
          " PCT=", GlobalVariableGet(TicketKey(ticket, "PCT")), " BE=", GlobalVariableGet(TicketKey(ticket, "BE")),
-         " 样本=", g_tp1Traces[i].samples, " 最高Bid=", g_tp1Traces[i].highBid, " 最低Ask=", g_tp1Traces[i].lowAsk,
+         " 样本=", g_tp1Traces[i].samples, " 最高Bid=", g_tp1Traces[i].highBid, " 最低Bid=", g_tp1Traces[i].lowBid, " 最低Ask=", g_tp1Traces[i].lowAsk,
          " 最大检查间隔ms=", g_tp1Traces[i].maxGap, " 连接=", TerminalInfoInteger(TERMINAL_CONNECTED),
          " 交易权限(终端/EA/账户/专家)=", TerminalInfoInteger(TERMINAL_TRADE_ALLOWED), "/", MQLInfoInteger(MQL_TRADE_ALLOWED),
          "/", AccountInfoInteger(ACCOUNT_TRADE_ALLOWED), "/", AccountInfoInteger(ACCOUNT_TRADE_EXPERT));

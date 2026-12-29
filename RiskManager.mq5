@@ -3,6 +3,7 @@
 
 // EA 属性、面板标题和启动日志共用同一个版本号。
 #define RM_VERSION "1.43"
+#property description "TP1 图表触价修正版"
 
 #property copyright   "Risk Manager, MIT License"
 #property link        ""
@@ -76,8 +77,9 @@ int OnInit()
    if(!EventSetMillisecondTimer(200))
       Print("RiskManager: [TP1] 定时器启动失败，仅靠报价检查，error=", GetLastError());
    UpdatePanel();
-   SetStatus("v" + RM_VERSION + " 就绪：" + _Symbol + "  只拖右侧色块来移动线");
+   SetStatus("v" + RM_VERSION + " TP1图表触价 就绪：" + _Symbol + "  只拖右侧色块来移动线");
    RecoverPendingFills();
+   g_tp1StartMsc = SymbolInfoInteger(_Symbol, SYMBOL_TIME_MSC);
    g_objectsReady = true;
    return INIT_SUCCEEDED;
 }

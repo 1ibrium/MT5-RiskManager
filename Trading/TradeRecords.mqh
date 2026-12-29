@@ -105,6 +105,8 @@ void RememberTrade(const ulong ticket, const bool partial)
 {
    if(ticket == 0)
       return;
+   // 手工接管时，该单开仓后、接管前的旧报价不属于新计划。
+   GlobalVariableSet(TicketKey(ticket, "TSCAN"), (double)SymbolInfoInteger(_Symbol, SYMBOL_TIME_MSC) + 1);
    GlobalVariableSet(TicketKey(ticket, "TP1"), NormalizePrice(g_tp1Price));
    GlobalVariableSet(TicketKey(ticket, "TP2"), partial ? NormalizePrice(g_tp2Price) : 0.0);
    GlobalVariableSet(TicketKey(ticket, "PCT"), g_tp1ClosePercent);
@@ -135,6 +137,7 @@ void ForgetTrade(const ulong ticket)
    GlobalVariableDel(TicketKey(ticket, "DONE"));
    GlobalVariableDel(TicketKey(ticket, "TAKE"));
    GlobalVariableDel(TicketKey(ticket, "TP1RETRY"));
+   GlobalVariableDel(TicketKey(ticket, "TSCAN"));
    GlobalVariableDel(TicketKey(ticket, "XCOOL"));
    ClearExit(ticket);
 }

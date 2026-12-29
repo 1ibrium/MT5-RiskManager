@@ -154,7 +154,7 @@ void AdoptExistingPositions()
          continue;
       }
       // 补记已经在管理中的单时，TP1 可能已经打到，不能再按“必须离开现价”拒绝。
-      if(!repairingManaged && partial && ((isBuy && tp1 <= BidPrice()) || (!isBuy && tp1 >= AskPrice())))
+      if(!repairingManaged && partial && TP1Touched(isBuy, tp1, TP1ChartPrice()))
       {
          failed++;
          SetStatus(isBuy ? "做多时 TP1 必须高于现价" : "做空时 TP1 必须低于现价");
@@ -231,7 +231,7 @@ void ApplyLinesToManagedPositions(const string changedLine)
    string reason = "";
    if((moveSL && sl <= 0.0) || (moveTP2 && tp <= 0.0) || (moveTP1 && tp1 <= 0.0))
       reason = "价格无效";
-   else if(moveTP1 && partial && (isBuy ? (tp1 <= open || tp1 <= BidPrice()) : (tp1 >= open || tp1 >= AskPrice())))
+   else if(moveTP1 && partial && ((isBuy ? tp1 <= open : tp1 >= open) || TP1Touched(isBuy, tp1, TP1ChartPrice())))
       reason = "TP1 必须在开仓价和现价的盈利一侧";
    else if(!moveSL && partial && !done && tp > 0.0 && (isBuy ? tp <= tp1 : tp >= tp1))
       reason = "TP2 必须比 TP1 更远";
@@ -247,7 +247,11 @@ void ApplyLinesToManagedPositions(const string changedLine)
       return;
    }
    if(moveTP1)
+   {
+      // 新目标只从本次改价后生效，之前的报价不能触发它。
+      GlobalVariableSet(TicketKey(ticket, "TSCAN"), (double)SymbolInfoInteger(_Symbol, SYMBOL_TIME_MSC) + 1);
       GlobalVariableSet(TicketKey(ticket, "TP1"), tp1);
+   }
    if(moveTP2)
       GlobalVariableSet(TicketKey(ticket, "TP2"), tp);
    Print("RiskManager: ", TicketText(ticket), " 拖动 ", changedLine, " = ",
